@@ -55,8 +55,15 @@ const joinRoomSchema = z.object({
     .max(40, 'Display name must be at most 40 characters.'),
 });
 
+const NATIVE_APP_ORIGINS = new Set([
+  'http://tauri.localhost',
+  'https://tauri.localhost',
+  'tauri://localhost',
+]);
+
 function isOriginAllowed(origin: string | undefined): boolean {
   if (!origin) return true;
+  if (NATIVE_APP_ORIGINS.has(origin)) return true;
   if (config.clientOrigins.includes('*')) return true;
   if (config.clientOrigins.includes(origin)) return true;
 
