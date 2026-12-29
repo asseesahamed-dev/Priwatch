@@ -276,9 +276,13 @@ Connection: close\r\n";
         }
     }
 
+    const MAX_CHUNK_BYTES: u64 = 4 * 1024 * 1024; // 4 MB max per HTTP 206 prevents WebView2 read-ahead OOM on 5GB+ files
     let (status_line, start, end) = if let Some(rh) = range_header {
         match parse_byte_range(rh, total_size) {
-            Some((s, e)) => ("HTTP/1.1 206 Partial Content", s, e),
+            Some((s, e)) => {
+                let capped_end = e.min(s.saturating_add(MAX_CHUNK_BYTES - 1)).min(total_size - 1);
+                ("HTTP/1.1 206 Partial Content", s, capped_end)
+            }
             None => {
                 let resp = format!(
                     "HTTP/1.1 416 Range Not Satisfiable\r\n{cors_headers}Content-Range: bytes */{total_size}\r\nContent-Length: 0\r\n\r\n"
@@ -290,7 +294,8 @@ Connection: close\r\n";
     } else if total_size == 0 {
         ("HTTP/1.1 200 OK", 0, 0)
     } else {
-        ("HTTP/1.1 200 OK", 0, total_size - 1)
+        let capped_end = (MAX_CHUNK_BYTES - 1).min(total_size - 1);
+        ("HTTP/1.1 206 Partial Content", 0, capped_end)
     };
 
     let content_length = if total_size == 0 {
