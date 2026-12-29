@@ -70,3 +70,86 @@ jobs:
         with:
           files: Priwatch-Setup.exe
           generate_release_notes: true
+
+  build-android:
+    name: Build Android APK & AAB (Priwatch.apk / Priwatch.aab)
+    runs-on: ubuntu-latest
+    env:
+      EXPO_PUBLIC_SERVER_URL: ${{ secrets.VITE_SERVER_URL }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Java 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install mobile dependencies
+        working-directory: apps/mobile
+        run: npm install --legacy-peer-deps --no-audit --no-fund
+
+      - name: Generate native Android project (Expo Prebuild)
+        working-directory: apps/mobile
+        run: npx expo prebuild --platform android --clean --no-install
+
+      - name: Configure optional release signing keystore
+        working-directory: apps/mobile/android
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$KEYSTORE_PASS" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASS" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > app/priwatch-release.keystore
+            echo "MYAPP_UPLOAD_STORE_FILE=priwatch-release.keystore" >> gradle.properties
+            echo "MYAPP_UPLOAD_KEY_ALIAS=$KEY_ALIAS" >> gradle.properties
+            echo "MYAPP_UPLOAD_STORE_PASSWORD=$KEYSTORE_PASS" >> gradle.properties
+            echo "MYAPP_UPLOAD_KEY_PASSWORD=$KEY_PASS" >> gradle.properties
+            echo "Release keystore configured from GitHub Secrets."
+          else
+            echo "No ANDROID_KEYSTORE_BASE64 secret set; Gradle will sign release APK with debug keystore for direct installation testing."
+          fi
+
+      - name: Build Priwatch.apk (assembleRelease) and Priwatch.aab (bundleRelease)
+        working-directory: apps/mobile/android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease bundleRelease --no-daemon
+
+      - name: Stage Priwatch.apk and Priwatch.aab
+        run: |
+          APK=$(find apps/mobile/android/app/build/outputs/apk/release -name "*.apk" | head -n 1)
+          AAB=$(find apps/mobile/android/app/build/outputs/bundle/release -name "*.aab" | head -n 1)
+          if [ -z "$APK" ]; then echo "ERROR: APK not generated!"; exit 1; fi
+          if [ -z "$AAB" ]; then echo "ERROR: AAB not generated!"; exit 1; fi
+          cp "$APK" Priwatch.apk
+          cp "$AAB" Priwatch.aab
+          ls -lh Priwatch.apk Priwatch.aab
+
+      - name: Upload Android artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Priwatch-Android
+          path: |
+            Priwatch.apk
+            Priwatch.aab
+
+      - name: Attach Priwatch.apk and Priwatch.aab to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            Priwatch.apk
+            Priwatch.aab
+          generate_release_notes: true
