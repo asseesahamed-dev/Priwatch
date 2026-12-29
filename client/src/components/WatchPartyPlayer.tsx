@@ -82,6 +82,10 @@ export function WatchPartyPlayer({
   const capturedStreamRef = useRef<MediaStream | null>(null);
   const capturedSourceUrlRef = useRef<string>('');
   const audioCtxRef = useRef<AudioContext | null>(null);
+  const mediaElementSourceRef = useRef<MediaElementAudioSourceNode | null>(null);
+  const mediaElementNodeRef = useRef<HTMLVideoElement | null>(null);
+  const hostGainNodeRef = useRef<GainNode | null>(null);
+  const streamDestRef = useRef<MediaStreamAudioDestinationNode | null>(null);
   const audioPollTimerRef = useRef<number | null>(null);
   const attachedMovieVideoSigRef = useRef<string>('');
   const attachedMovieAudioSigRef = useRef<string>('');
@@ -109,6 +113,7 @@ export function WatchPartyPlayer({
   const [needsEnableAudio, setNeedsEnableAudio] = useState(false);
   const [videoError, setVideoError] = useState<string | null>(null);
   const [resolutionLabel, setResolutionLabel] = useState<string | null>(null);
+  const [fitMode, setFitMode] = useState<'contain' | 'cover' | 'fill'>('contain');
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [syncBadge, setSyncBadge] = useState<{ status: SyncStatus; driftMs: number }>({
     status: 'synced',
@@ -137,21 +142,22 @@ export function WatchPartyPlayer({
         void audioCtxRef.current.close().catch(() => {});
         audioCtxRef.current = null;
       }
+      mediaElementSourceRef.current = null;
+      mediaElementNodeRef.current = null;
+      hostGainNodeRef.current = null;
+      streamDestRef.current = null;
       capturedStreamRef.current = null;
       capturedSourceUrlRef.current = '';
     };
   }, []);
 
   // Reset local preview when Watch Party stops or changes away from local file
+  // (Keep persistent AudioContext alive while <video> element exists so 2nd movie still has audio!)
   useEffect(() => {
     if (!watchParty?.active || watchParty.sourceType !== 'local') {
       if (audioPollTimerRef.current) {
         window.clearInterval(audioPollTimerRef.current);
         audioPollTimerRef.current = null;
-      }
-      if (audioCtxRef.current) {
-        void audioCtxRef.current.close().catch(() => {});
-        audioCtxRef.current = null;
       }
       setLocalFileUrl(null);
       setIsDesktopLocalStream(false);
@@ -229,41 +235,45 @@ export function WatchPartyPlayer({
   };
 
   /**
-   * Properly downmixes 5.1/7.1 surround movie audio into clean 2.0 stereo so the
-   * Center channel (actors' voices/dialogue!) is folded loud & clear into BOTH L and R
-   * instead of being dropped or phase-cancelled while only background music plays.
-   * Does NOT connect to audioCtx.destination so the host hears zero echo.
+   * Routes the host's <video> element ONCE through a persistent Web Audio pipeline:
+   *   video -> 5.1-to-2.0 speaker downmix (folds Center dialogue into L+R!)
+   *         -> gentle dialogue compressor
+   *         -> (A) hostGain -> ctx.destination  (host speakers, independent mute/volume)
+   *         -> (B) MediaStreamDestination       (WebRTC participants)
+   * Guarantees host AND participants hear the 100% IDENTICAL, synchronized, loud-dialogue audio!
    */
-  const buildDialogueSafeStereoStream = (
-    videoTrack: MediaStreamTrack,
-    rawAudioTrack: MediaStreamTrack | undefined
-  ): MediaStream => {
-    if (!rawAudioTrack) return new MediaStream([videoTrack]);
+  const ensureUnifiedHostAudioGraph = (
+    el: HTMLVideoElement
+  ): MediaStreamTrack | null => {
     try {
-      if (audioCtxRef.current) {
-        void audioCtxRef.current.close().catch(() => {});
-        audioCtxRef.current = null;
-      }
       const AudioCtx =
         window.AudioContext ||
         (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-      if (!AudioCtx) return new MediaStream([videoTrack, rawAudioTrack]);
+      if (!AudioCtx) return null;
 
-      const ctx = new AudioCtx({ sampleRate: 48000 });
-      audioCtxRef.current = ctx;
-      if (ctx.state === 'suspended') {
-        void ctx.resume().catch(() => {});
+      if (
+        audioCtxRef.current &&
+        mediaElementNodeRef.current === el &&
+        streamDestRef.current
+      ) {
+        if (audioCtxRef.current.state === 'suspended') {
+          void audioCtxRef.current.resume().catch(() => {});
+        }
+        el.muted = false;
+        el.volume = 1;
+        return streamDestRef.current.stream.getAudioTracks()[0] || null;
       }
 
-      const source = ctx.createMediaStreamSource(new MediaStream([rawAudioTrack]));
-      // Explicit speaker-layout downmix folds 5.1 Center (dialogue) into L & R at -3 dB (0.707)
+      // Fresh AudioContext bound to this <video> element
+      const ctx = new AudioCtx({ sampleRate: 48000 });
+      const source = ctx.createMediaElementSource(el);
+
       const downmix = ctx.createGain();
       downmix.channelCount = 2;
       downmix.channelCountMode = 'explicit';
       downmix.channelInterpretation = 'speakers';
       downmix.gain.value = 1.0;
 
-      // Gentle dialogue leveling so quiet actor speech stays clear without loud music clipping
       const compressor = ctx.createDynamicsCompressor();
       compressor.threshold.value = -18;
       compressor.knee.value = 12;
@@ -271,29 +281,42 @@ export function WatchPartyPlayer({
       compressor.attack.value = 0.005;
       compressor.release.value = 0.15;
 
+      const hostGain = ctx.createGain();
+      hostGain.gain.value = speakerMuted || localMuted ? 0 : localVolume;
+
       const dest = ctx.createMediaStreamDestination();
       dest.channelCount = 2;
       dest.channelCountMode = 'explicit';
 
       source.connect(downmix);
       downmix.connect(compressor);
+      compressor.connect(hostGain);
+      hostGain.connect(ctx.destination);
       compressor.connect(dest);
 
-      const mixedAudioTrack = dest.stream.getAudioTracks()[0];
-      if (!mixedAudioTrack) return new MediaStream([videoTrack, rawAudioTrack]);
+      // Keep <video> unmuted at volume=1 so Web Audio always feeds BOTH host speakers AND participants
+      el.muted = false;
+      el.volume = 1;
+      if (ctx.state === 'suspended') {
+        void ctx.resume().catch(() => {});
+      }
 
-      const inputChannels = rawAudioTrack.getSettings?.().channelCount;
-      console.log('[PrivateRoom:HostAudio] Dialogue-safe 2.0 stereo downmix active', {
-        inputChannels: inputChannels ?? 'unknown',
-        outputChannels: 2,
+      audioCtxRef.current = ctx;
+      mediaElementSourceRef.current = source;
+      mediaElementNodeRef.current = el;
+      hostGainNodeRef.current = hostGain;
+      streamDestRef.current = dest;
+
+      const mixedTrack = dest.stream.getAudioTracks()[0] || null;
+      console.log('[PrivateRoom:HostAudio] Unified host+participant stereo downmix graph active', {
         sampleRate: ctx.sampleRate,
-        trackState: mixedAudioTrack.readyState,
+        state: ctx.state,
+        mixedTrackState: mixedTrack?.readyState || 'none',
       });
-
-      return new MediaStream([videoTrack, mixedAudioTrack]);
+      return mixedTrack;
     } catch (err) {
-      console.warn('[PrivateRoom:HostAudio] Stereo downmix fallback to raw audio:', err);
-      return new MediaStream([videoTrack, rawAudioTrack]);
+      console.warn('[PrivateRoom:HostAudio] Unified AudioContext fallback to captureStream audio:', err);
+      return null;
     }
   };
 
@@ -323,10 +346,13 @@ export function WatchPartyPlayer({
     }
 
     try {
+      // First wire unified AudioContext so host AND participants share ONE synchronized dialogue-safe audio clock
+      const mixedAudioTrack = ensureUnifiedHostAudioGraph(el);
+
       // Cap capture at 24 FPS for cinematic smoothness and 60% lower RAM/CPU pressure on 5GB+ movies
       const captured = captureFn.call(el, 24);
       const videoTracks = captured.getVideoTracks();
-      const audioTracks = captured.getAudioTracks();
+      const rawAudioTracks = captured.getAudioTracks();
 
       if (videoTracks.length === 0) {
         // Wait for first decoded frame before publishing
@@ -338,46 +364,40 @@ export function WatchPartyPlayer({
         audioPollTimerRef.current = null;
       }
 
-      const publishStream = buildDialogueSafeStereoStream(videoTracks[0], audioTracks[0]);
+      const finalAudioTrack = mixedAudioTrack || rawAudioTracks[0] || null;
+      const publishStream = finalAudioTrack
+        ? new MediaStream([videoTracks[0], finalAudioTrack])
+        : new MediaStream([videoTracks[0]]);
+
       capturedStreamRef.current = publishStream;
       capturedSourceUrlRef.current = currentSrc;
-      setStreamHasAudio(audioTracks.length > 0);
+      setStreamHasAudio(Boolean(finalAudioTrack));
       setIsStreamingLive(true);
 
-      console.log('[PrivateRoom:HostAudio] Captured host movie stream (24fps cap)', {
-        movieAudioTrackCount: audioTracks.length,
+      console.log('[PrivateRoom:HostAudio] Captured host movie stream (24fps cap, unified A/V)', {
+        usingUnifiedGraph: Boolean(mixedAudioTrack),
+        rawAudioTrackCount: rawAudioTracks.length,
         videoTrackCount: videoTracks.length,
-        audioReadyState: audioTracks[0]?.readyState || 'none',
-        audioEnabled: audioTracks[0]?.enabled ?? false,
-        audioMuted: audioTracks[0]?.muted ?? null,
+        audioReadyState: finalAudioTrack?.readyState || 'none',
+        audioEnabled: finalAudioTrack?.enabled ?? false,
         streamId: publishStream.id,
       });
 
-      // Listen for delayed audio track arrival on Chromium captureStream() WITHOUT creating a second capture sink
-      captured.onaddtrack = () => {
-        const latestAudio = captured.getAudioTracks();
-        if (latestAudio.length > 0) {
-          const upgraded = buildDialogueSafeStereoStream(videoTracks[0], latestAudio[0]);
-          capturedStreamRef.current = upgraded;
-          setStreamHasAudio(true);
-          void onPublishMovieStream(upgraded);
-        }
-      };
-
       await onPublishMovieStream(publishStream);
 
-      // Fallback poll in case Chromium attaches the captured audio track asynchronously without firing onaddtrack
-      if (audioTracks.length === 0) {
+      // Fallback poll only if unified graph wasn't created and Chromium attaches raw audio asynchronously
+      if (!finalAudioTrack) {
         let attempts = 0;
         audioPollTimerRef.current = window.setInterval(() => {
           attempts += 1;
-          const latestAudio = captured.getAudioTracks();
-          if (latestAudio.length > 0) {
+          const retryMixed = streamDestRef.current?.stream.getAudioTracks()[0] || null;
+          const latestAudio = retryMixed || captured.getAudioTracks()[0] || null;
+          if (latestAudio) {
             if (audioPollTimerRef.current) {
               window.clearInterval(audioPollTimerRef.current);
               audioPollTimerRef.current = null;
             }
-            const upgraded = buildDialogueSafeStereoStream(videoTracks[0], latestAudio[0]);
+            const upgraded = new MediaStream([videoTracks[0], latestAudio]);
             capturedStreamRef.current = upgraded;
             setStreamHasAudio(true);
             void onPublishMovieStream(upgraded);
@@ -481,7 +501,7 @@ export function WatchPartyPlayer({
     }
   }, [isViewerLiveStream, remoteMovieStream, watchParty?.isPlaying, hasFirstFrame]);
 
-  // Keep <video> volume/mute synced without resetting srcObject
+  // Keep <video> / hostGainNode volume & mute synced without resetting srcObject
   useEffect(() => {
     const videoEl = videoRef.current;
     const audioEl = remoteAudioRef.current;
@@ -491,6 +511,18 @@ export function WatchPartyPlayer({
     if (!videoEl) return;
 
     const wantMuted = speakerMuted || localMuted;
+
+    // When host uses the unified Web Audio graph, control ONLY hostGainNode so participants are NEVER muted!
+    if (hostGainNodeRef.current && mediaElementNodeRef.current === videoEl) {
+      hostGainNodeRef.current.gain.value = wantMuted ? 0 : localVolume;
+      videoEl.muted = false;
+      videoEl.volume = 1;
+      if (!wantMuted && audioCtxRef.current?.state === 'suspended') {
+        void audioCtxRef.current.resume().catch(() => {});
+      }
+      return;
+    }
+
     videoEl.volume = localVolume;
     if (isViewerLiveStream && needsEnableAudio && !wantMuted) {
       // Keep muted until the user clicks "Enable Movie Audio" so video doesn't pause
@@ -1153,7 +1185,9 @@ export function WatchPartyPlayer({
           onClick={() => {
             if (isHost) handleHostPlayPause();
           }}
-          className={`h-full w-full object-contain ${isHost ? 'cursor-pointer' : ''} ${
+          className={`h-full w-full ${
+            fitMode === 'cover' ? 'object-cover' : fitMode === 'fill' ? 'object-fill' : 'object-contain'
+          } ${isHost ? 'cursor-pointer' : ''} ${
             isViewerLiveStream && !hasFirstFrame && !hasRemoteMovieTracks ? 'opacity-0' : 'opacity-100'
           }`}
         />
@@ -1213,7 +1247,16 @@ export function WatchPartyPlayer({
               onUnlockRemoteAudio?.();
               const el = videoRef.current;
               if (!el) return;
-              el.muted = speakerMuted || localMuted;
+              if (audioCtxRef.current?.state === 'suspended') {
+                void audioCtxRef.current.resume().catch(() => {});
+              }
+              if (hostGainNodeRef.current && mediaElementNodeRef.current === el) {
+                hostGainNodeRef.current.gain.value = speakerMuted || localMuted ? 0 : localVolume;
+                el.muted = false;
+                el.volume = 1;
+              } else {
+                el.muted = speakerMuted || localMuted;
+              }
               void el
                 .play()
                 .then(() => {
@@ -1361,6 +1404,17 @@ export function WatchPartyPlayer({
             className="hidden sm:block w-16 h-1.5 accent-indigo-500 cursor-pointer"
             aria-label="Movie volume"
           />
+
+          <button
+            type="button"
+            onClick={() =>
+              setFitMode((m) => (m === 'contain' ? 'cover' : m === 'cover' ? 'fill' : 'contain'))
+            }
+            className="shrink-0 rounded-lg border border-slate-700 bg-slate-800 px-2 py-1 text-[11px] font-semibold text-slate-200 hover:bg-slate-700 hover:text-white cursor-pointer transition"
+            title="Change aspect ratio: Fit (full frame), Fill (zoom crop), or Stretch"
+          >
+            {fitMode === 'contain' ? 'Fit' : fitMode === 'cover' ? 'Fill' : 'Stretch'}
+          </button>
 
           <button
             type="button"

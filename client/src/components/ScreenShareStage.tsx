@@ -23,7 +23,7 @@ export function ScreenShareStage({
 }: ScreenShareStageProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
-  const [fitMode, setFitMode] = useState<'contain' | 'cover'>('contain');
+  const [fitMode, setFitMode] = useState<'contain' | 'cover' | 'fill'>('contain');
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [resolutionLabel, setResolutionLabel] = useState<string | null>(null);
 
@@ -125,11 +125,13 @@ export function ScreenShareStage({
           )}
           <button
             type="button"
-            onClick={() => setFitMode((m) => (m === 'contain' ? 'cover' : 'contain'))}
+            onClick={() =>
+              setFitMode((m) => (m === 'contain' ? 'cover' : m === 'cover' ? 'fill' : 'contain'))
+            }
             className="rounded-xl bg-slate-950/80 px-2.5 py-1.5 text-xs font-medium text-slate-200 backdrop-blur-md border border-white/10 hover:bg-slate-800 transition cursor-pointer"
-            title="Toggle video fit mode"
+            title="Toggle aspect ratio: Fit, Fill, or Stretch"
           >
-            {fitMode === 'contain' ? 'Fill' : 'Fit'}
+            {fitMode === 'contain' ? 'Fit' : fitMode === 'cover' ? 'Fill' : 'Stretch'}
           </button>
           <button
             type="button"
@@ -156,7 +158,9 @@ export function ScreenShareStage({
             muted={isSelf || speakerMuted}
             onLoadedMetadata={updateResolution}
             onResize={updateResolution}
-            className={`h-full w-full ${fitMode === 'contain' ? 'object-contain' : 'object-cover'}`}
+            className={`h-full w-full ${
+              fitMode === 'cover' ? 'object-cover' : fitMode === 'fill' ? 'object-fill' : 'object-contain'
+            }`}
           />
         ) : (
           <div className="flex flex-col items-center gap-3 text-slate-400 px-4 text-center">

@@ -76,6 +76,7 @@ export function RoomScreen({ session, onClosed }: RoomScreenProps) {
   const [connected, setConnected] = useState(false);
   const [isLandscape, setIsLandscape] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [fitMode, setFitMode] = useState<'contain' | 'cover'>('contain');
   const [controlsVisible, setControlsVisible] = useState(true);
   const [stripCollapsed, setStripCollapsed] = useState(false);
   const [showParticipants, setShowParticipants] = useState(false);
@@ -444,6 +445,12 @@ export function RoomScreen({ session, onClosed }: RoomScreenProps) {
           </View>
 
           <View style={styles.headerActions}>
+            <Pressable
+              style={styles.fitBtn}
+              onPress={() => setFitMode((m) => (m === 'contain' ? 'cover' : 'contain'))}
+            >
+              <Text style={styles.fitBtnText}>{fitMode === 'contain' ? 'Fit' : 'Fill'}</Text>
+            </Pressable>
             <Pressable style={styles.headerBtn} onPress={() => void toggleOrientation()}>
               {isLandscape ? <Minimize2 color="#cbd5e1" size={17} /> : <Maximize2 color="#cbd5e1" size={17} />}
             </Pressable>
@@ -469,14 +476,14 @@ export function RoomScreen({ session, onClosed }: RoomScreenProps) {
           <VideoView
             style={styles.fullVideo}
             videoTrack={remoteMovieTrack}
-            objectFit="contain"
+            objectFit={fitMode}
           />
         ) : localMovieUri && session.isHost ? (
           <Video
             ref={videoRef}
             source={{ uri: localMovieUri }}
             style={styles.fullVideo}
-            resizeMode={ResizeMode.CONTAIN}
+            resizeMode={fitMode === 'cover' ? ResizeMode.COVER : ResizeMode.CONTAIN}
             useNativeControls={!isFullscreen || controlsVisible}
             shouldPlay
             isMuted={speakerMuted}
@@ -486,7 +493,7 @@ export function RoomScreen({ session, onClosed }: RoomScreenProps) {
             ref={videoRef}
             source={{ uri: watchParty.url }}
             style={styles.fullVideo}
-            resizeMode={ResizeMode.CONTAIN}
+            resizeMode={fitMode === 'cover' ? ResizeMode.COVER : ResizeMode.CONTAIN}
             useNativeControls={!session.isHost ? false : !isFullscreen || controlsVisible}
             shouldPlay={watchParty.isPlaying}
             isMuted={speakerMuted}
@@ -526,13 +533,24 @@ export function RoomScreen({ session, onClosed }: RoomScreenProps) {
                 </Text>
                 <Text style={styles.fsStatusDot}>{connected ? '●' : '○'}</Text>
               </View>
-              <Pressable
-                style={styles.fsExitBtn}
-                onPress={() => void exitFullscreen()}
-              >
-                <Minimize2 color="#fff" size={18} />
-                <Text style={styles.fsExitText}>Exit</Text>
-              </Pressable>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                <Pressable
+                  style={styles.fsExitBtn}
+                  onPress={() => {
+                    revealControlsTemporarily();
+                    setFitMode((m) => (m === 'contain' ? 'cover' : 'contain'));
+                  }}
+                >
+                  <Text style={styles.fsExitText}>{fitMode === 'contain' ? 'Fit' : 'Fill'}</Text>
+                </Pressable>
+                <Pressable
+                  style={styles.fsExitBtn}
+                  onPress={() => void exitFullscreen()}
+                >
+                  <Minimize2 color="#fff" size={18} />
+                  <Text style={styles.fsExitText}>Exit</Text>
+                </Pressable>
+              </View>
             </View>
 
             <View style={styles.fsBottomBar}>
@@ -793,6 +811,15 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
+  fitBtn: {
+    height: 36,
+    paddingHorizontal: 11,
+    borderRadius: 10,
+    backgroundColor: '#1e293b',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  fitBtnText: { color: '#e2e8f0', fontSize: 12, fontWeight: '700' },
   noticeBar: {
     backgroundColor: 'rgba(245,158,11,0.12)',
     paddingHorizontal: 14,
