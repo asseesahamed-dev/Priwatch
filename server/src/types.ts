@@ -17,6 +17,19 @@ export interface WatchPartyState {
   updatedBy: string;
 }
 
+export interface RoomSegmentManifest {
+  movieSessionId: string;
+  title: string;
+  durationSec: number;
+  segmentDurationSec: number;
+  totalSegments: number;
+  maxQuality: '480p' | '720p' | '1080p';
+  availableTiers: ('480p' | '720p' | '1080p')[];
+  seekEpoch: number;
+  mimeCodec: string;
+  createdAt: number;
+}
+
 export interface ParticipantRecord {
   id: string;
   displayName: string;
@@ -58,6 +71,7 @@ export interface RoomRecord {
   locked: boolean;
   activeScreenSharerId: string | null;
   watchParty: WatchPartyState | null;
+  bufferManifest?: RoomSegmentManifest | null;
   participants: Record<string, ParticipantRecord>;
   /** Maps SHA-256 hash of ephemeral token -> participantId */
   tokenHashes: Record<string, string>;
@@ -93,6 +107,7 @@ export interface RoomPublicState {
   hostParticipantId: string;
   activeScreenSharerId: string | null;
   watchParty: WatchPartyState | null;
+  bufferManifest?: RoomSegmentManifest | null;
   createdAt: number;
   expiresAt: number;
   maxParticipants: number;

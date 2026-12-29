@@ -60,6 +60,7 @@ interface UseWebRTCRoomOptions {
 
 export interface RoomController {
   participants: Participant[];
+  socket: Socket | null;
   remoteStreams: Record<string, RemoteMediaStreams>;
   localStream: MediaStream | null;
   localScreenStream: MediaStream | null;
@@ -116,6 +117,7 @@ export interface RoomController {
 
 export function useWebRTCRoom({ session, onClosed }: UseWebRTCRoomOptions): RoomController {
   const [participants, setParticipants] = useState<Participant[]>([]);
+  const [socketInstance, setSocketInstance] = useState<Socket | null>(null);
   const [remoteStreams, setRemoteStreams] = useState<Record<string, RemoteMediaStreams>>({});
   const [localStream, setLocalStream] = useState<MediaStream | null>(null);
   const [localScreenStream, setLocalScreenStream] = useState<MediaStream | null>(null);
@@ -524,6 +526,7 @@ export function useWebRTCRoom({ session, onClosed }: UseWebRTCRoomOptions): Room
       socketRef.current.removeAllListeners();
       socketRef.current.disconnect();
       socketRef.current = null;
+      setSocketInstance(null);
     }
   }, [cleanupPeer]);
 
@@ -1113,6 +1116,7 @@ export function useWebRTCRoom({ session, onClosed }: UseWebRTCRoomOptions): Room
         randomizationFactor: 0.3,
       });
       socketRef.current = socket;
+      setSocketInstance(socket);
 
       const syncServerClock = () => {
         const t0 = Date.now();
@@ -2251,6 +2255,7 @@ export function useWebRTCRoom({ session, onClosed }: UseWebRTCRoomOptions): Room
 
   return {
     participants,
+    socket: socketInstance,
     remoteStreams,
     localStream,
     localScreenStream,

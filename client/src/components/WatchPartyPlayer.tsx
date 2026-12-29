@@ -1,5 +1,13 @@
 import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
-import { computeSyncAction, formatClock } from '@privateroom/shared';
+import {
+  BUFFER_MODE_LIST,
+  computeSyncAction,
+  formatClock,
+  getAllowedQualityTiers,
+  type BufferMode,
+  type ConcreteQualityTier,
+  type QualityTier,
+} from '@privateroom/shared';
 import {
   AlertTriangle,
   Film,
@@ -58,6 +66,27 @@ interface WatchPartyPlayerProps {
   onStop: () => void;
   onReportSyncStatus: (status: SyncStatus, driftMs: number) => void;
   onSwitchToScreenShare?: () => void;
+  // Additive callbacks & props for ahead-of-playback buffering, independent participant quality & fullscreen PiP
+  onHostDesktopMovieSelected?: (filePath: string, title: string) => void;
+  onHostSeekCommitNotify?: (timeSec: number) => void;
+  onHostDurationDetected?: (durationSec: number) => void;
+  onHostTimeUpdateNotify?: (timeSec: number, isPlaying: boolean) => void;
+  hostMaxQuality?: ConcreteQualityTier;
+  participantQuality?: QualityTier;
+  participantActiveQuality?: ConcreteQualityTier;
+  onParticipantQualityChange?: (tier: QualityTier) => void;
+  bufferMode?: BufferMode;
+  onBufferModeChange?: (mode: BufferMode) => void;
+  wifiOnly?: boolean;
+  onWifiOnlyChange?: (enabled: boolean) => void;
+  bufferedAheadSec?: number;
+  targetBufferSec?: number;
+  bufferedBytes?: number;
+  pausedForCellular?: boolean;
+  bufferActive?: boolean;
+  pipStream?: MediaStream | null;
+  pipName?: string;
+  pipCamEnabled?: boolean;
 }
 
 export function WatchPartyPlayer({
@@ -74,9 +103,30 @@ export function WatchPartyPlayer({
   onStop,
   onReportSyncStatus,
   onSwitchToScreenShare,
+  onHostDesktopMovieSelected,
+  onHostSeekCommitNotify,
+  onHostDurationDetected,
+  onHostTimeUpdateNotify,
+  hostMaxQuality = '1080p',
+  participantQuality = 'auto',
+  participantActiveQuality = '720p',
+  onParticipantQualityChange,
+  bufferMode = 'balanced',
+  onBufferModeChange,
+  wifiOnly = false,
+  onWifiOnlyChange,
+  bufferedAheadSec = 0,
+  targetBufferSec = 120,
+  bufferedBytes = 0,
+  pausedForCellular = false,
+  bufferActive = false,
+  pipStream = null,
+  pipName = '',
+  pipCamEnabled = false,
 }: WatchPartyPlayerProps) {
   const videoRef = useRef<CapturableVideoElement | null>(null);
   const remoteAudioRef = useRef<HTMLAudioElement | null>(null);
+  const pipVideoRef = useRef<HTMLVideoElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const localObjectUrlRef = useRef<string | null>(null);
   const capturedStreamRef = useRef<MediaStream | null>(null);
@@ -115,6 +165,8 @@ export function WatchPartyPlayer({
   const [resolutionLabel, setResolutionLabel] = useState<string | null>(null);
   const [fitMode, setFitMode] = useState<'contain' | 'cover' | 'fill'>('contain');
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [pipDismissed, setPipDismissed] = useState(false);
+  const [bufferMenuOpen, setBufferMenuOpen] = useState(false);
   const [syncBadge, setSyncBadge] = useState<{ status: SyncStatus; driftMs: number }>({
     status: 'synced',
     driftMs: 0,
@@ -652,6 +704,24 @@ export function WatchPartyPlayer({
     return () => window.clearInterval(timer);
   }, [isHost, watchParty?.active, onControl]);
 
+  // Attach fullscreen bottom-right participant PiP video stream (strictly muted to prevent echo)
+  useEffect(() => {
+    const el = pipVideoRef.current;
+    if (!el) return;
+    if (el.srcObject !== pipStream) {
+      el.srcObject = pipStream || null;
+    }
+    if (pipStream) {
+      el.muted = true;
+      void el.play().catch(() => {});
+    }
+  }, [pipStream, isFullscreen, pipDismissed]);
+
+  // Reset PiP dismissed state when exiting fullscreen
+  useEffect(() => {
+    if (!isFullscreen) setPipDismissed(false);
+  }, [isFullscreen]);
+
   // Track fullscreen changes
   useEffect(() => {
     const onFs = () => setIsFullscreen(Boolean(document.fullscreenElement));
@@ -692,6 +762,7 @@ export function WatchPartyPlayer({
       }
 
       const info = await startNativeLocalMovieServer(filePath);
+      onHostDesktopMovieSelected?.(filePath, info.fileName);
       setLocalFileUrl(info.url);
       setIsDesktopLocalStream(true);
       setLargeFileNotice(
@@ -795,6 +866,7 @@ export function WatchPartyPlayer({
       playbackRate: el.playbackRate,
       isPlaying: !el.paused,
     });
+    onHostSeekCommitNotify?.(clamped);
   };
 
   const handleHostSkip = (deltaSec: number) => {
@@ -1019,6 +1091,20 @@ export function WatchPartyPlayer({
             )}
             <span>{badgeLabel}</span>
           </span>
+          {!isHost && bufferActive && (
+            <span
+              className={`hidden md:inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-medium tabular-nums ${
+                pausedForCellular
+                  ? 'bg-amber-500/20 text-amber-200'
+                  : 'bg-sky-500/15 text-sky-200'
+              }`}
+              title="Pre-buffered movie data ahead of playback"
+            >
+              {pausedForCellular
+                ? 'Wi-Fi Only Paused'
+                : `Buf ${Math.round(bufferedAheadSec)}s / ${Math.round(targetBufferSec)}s · ${(bufferedBytes / (1024 * 1024)).toFixed(1)} MB`}
+            </span>
+          )}
           {(isHostLocalStream || isViewerLiveStream) && (
             <span
               className={`hidden sm:inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
@@ -1084,7 +1170,10 @@ export function WatchPartyPlayer({
             const el = e.currentTarget;
             updateResolution();
             const dur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : 0;
-            if (dur > 0) setDuration(dur);
+            if (dur > 0) {
+              setDuration(dur);
+              if (isHost) onHostDurationDetected?.(dur);
+            }
             setVideoError(null);
 
             if (isHostLocalStream) {
@@ -1139,6 +1228,7 @@ export function WatchPartyPlayer({
             }
             if (!isViewerLiveStream && !isSeekingRef.current) {
               setCurrentTime(e.currentTarget.currentTime);
+              if (isHost) onHostTimeUpdateNotify?.(e.currentTarget.currentTime, !e.currentTarget.paused);
             }
           }}
           onPlay={(e) => {
@@ -1276,6 +1366,54 @@ export function WatchPartyPlayer({
           </button>
         )}
 
+        {/* Fullscreen bottom-right ~5cm x 5cm participant PiP popup with X close button */}
+        {isFullscreen && pipName && !pipDismissed && (
+          <div className="absolute bottom-16 right-4 z-30 h-[190px] w-[190px] overflow-hidden rounded-2xl border border-white/20 bg-[#0d1322]/95 shadow-2xl">
+            {pipCamEnabled && pipStream && pipStream.getVideoTracks().some((t) => t.readyState === 'live') ? (
+              <video
+                ref={pipVideoRef}
+                autoPlay
+                playsInline
+                muted
+                className="h-full w-full object-cover"
+              />
+            ) : (
+              <div className="flex h-full w-full items-center justify-center bg-gradient-to-br from-indigo-900 to-slate-900">
+                <span className="flex h-16 w-16 items-center justify-center rounded-full bg-indigo-500/30 text-xl font-bold text-white ring-1 ring-white/20">
+                  {pipName
+                    .trim()
+                    .split(/\s+/)
+                    .slice(0, 2)
+                    .map((s) => s[0]?.toUpperCase() || '')
+                    .join('') || '?'}
+                </span>
+              </div>
+            )}
+            <button
+              type="button"
+              onClick={() => setPipDismissed(true)}
+              aria-label="Close participant preview"
+              title="Close participant preview"
+              className="absolute top-2 right-2 flex h-7 w-7 items-center justify-center rounded-full bg-black/75 text-white hover:bg-rose-600 transition cursor-pointer"
+            >
+              <X className="h-4 w-4" />
+            </button>
+            <div className="pointer-events-none absolute bottom-0 inset-x-0 bg-gradient-to-t from-black/80 to-transparent px-2.5 py-1.5">
+              <p className="truncate text-[11px] font-medium text-white">{pipName}</p>
+            </div>
+          </div>
+        )}
+
+        {isFullscreen && pipName && pipDismissed && (
+          <button
+            type="button"
+            onClick={() => setPipDismissed(false)}
+            className="absolute bottom-16 right-4 z-30 rounded-full border border-white/15 bg-black/75 px-3 py-1.5 text-[11px] font-medium text-slate-100 hover:bg-indigo-600 transition cursor-pointer"
+          >
+            Show {pipName}
+          </button>
+        )}
+
         {/* Clear Honest Error Banner */}
         {videoError && (
           <div className="absolute inset-0 flex items-center justify-center bg-black/85 p-6">
@@ -1404,6 +1542,87 @@ export function WatchPartyPlayer({
             className="hidden sm:block w-16 h-1.5 accent-indigo-500 cursor-pointer"
             aria-label="Movie volume"
           />
+
+          {/* Independent Participant Quality Selector (capped at host's maxQuality ceiling) */}
+          {!isHost && onParticipantQualityChange && (
+            <select
+              value={participantQuality}
+              onChange={(e) => onParticipantQualityChange(e.target.value as QualityTier)}
+              className="rounded-lg border border-slate-700 bg-slate-800 px-1.5 py-1 text-[11px] font-medium text-indigo-200 cursor-pointer"
+              aria-label="Participant video quality"
+              title={`Choose your quality (Auto currently ${participantActiveQuality})`}
+            >
+              <option value="auto">Auto ({participantActiveQuality})</option>
+              {getAllowedQualityTiers(hostMaxQuality).map((t) => (
+                <option key={t} value={t}>
+                  {t}
+                </option>
+              ))}
+            </select>
+          )}
+
+          {/* Buffering Mode & Data Saver Menu (participants) */}
+          {!isHost && onBufferModeChange && (
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setBufferMenuOpen((v) => !v)}
+                className="shrink-0 rounded-lg border border-slate-700 bg-slate-800 px-2 py-1 text-[11px] font-semibold text-emerald-200 hover:bg-slate-700 cursor-pointer transition"
+                title="Buffering & Data Saver Mode"
+              >
+                {bufferMode === 'data-saver'
+                  ? 'Saver'
+                  : bufferMode === 'smooth'
+                  ? '5m Buf'
+                  : 'Bal'}
+              </button>
+              {bufferMenuOpen && (
+                <div className="absolute bottom-full right-0 mb-2 z-50 w-64 rounded-2xl border border-slate-700 bg-[#0f1626] p-3 shadow-2xl space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-300">
+                      Buffering &amp; Data Saver
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setBufferMenuOpen(false)}
+                      className="text-slate-400 hover:text-white cursor-pointer"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                  {BUFFER_MODE_LIST.map((m) => (
+                    <button
+                      key={m.mode}
+                      type="button"
+                      onClick={() => onBufferModeChange(m.mode)}
+                      className={`w-full rounded-xl border px-2.5 py-2 text-left transition cursor-pointer ${
+                        bufferMode === m.mode
+                          ? 'border-indigo-500 bg-indigo-500/20 text-white'
+                          : 'border-slate-800 bg-slate-900/60 text-slate-300 hover:bg-slate-800'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between text-xs font-semibold">
+                        <span>{m.label}</span>
+                        <span className="text-[10px] opacity-75">~{m.approxMbPerMin} MB/m</span>
+                      </div>
+                      <p className="text-[10px] text-slate-400 mt-0.5">{m.description}</p>
+                    </button>
+                  ))}
+                  {onWifiOnlyChange && (
+                    <label className="flex items-center justify-between rounded-xl border border-slate-800 bg-slate-900/60 px-2.5 py-2 text-[11px] text-slate-200 cursor-pointer">
+                      <span>Wi-Fi only pre-buffer</span>
+                      <input
+                        type="checkbox"
+                        checked={wifiOnly}
+                        onChange={(e) => onWifiOnlyChange(e.target.checked)}
+                        className="accent-indigo-500"
+                      />
+                    </label>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
 
           <button
             type="button"

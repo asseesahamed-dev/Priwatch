@@ -77,3 +77,18 @@ export async function startNativeTranscode(params: {
 export async function stopNativeTranscode(): Promise<void> {
   return invoke<void>('stop_movie_transcode');
 }
+
+export async function generateNativeMovieSegment(params: {
+  sessionId: string;
+  inputPath: string;
+  tier: ConcreteQualityTier;
+  segmentIndex: number;
+  segmentDurationSec: number;
+}): Promise<Uint8Array> {
+  const bytes = await invoke<number[]>('generate_movie_segment', { req: params });
+  return new Uint8Array(bytes);
+}
+
+export async function clearNativeSegmentCache(): Promise<void> {
+  return invoke<void>('clear_segment_cache');
+}

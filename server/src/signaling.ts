@@ -6,6 +6,7 @@ import {
   toPublicParticipant,
   type RoomPublicState,
   type RoomRecord,
+  type RoomSegmentManifest,
   type SyncStatus,
   type WatchPartyState,
 } from './types.js';
@@ -24,6 +25,7 @@ export function buildRoomPublicState(room: RoomRecord): RoomPublicState {
     hostParticipantId: room.hostParticipantId,
     activeScreenSharerId: room.activeScreenSharerId,
     watchParty: room.watchParty || null,
+    bufferManifest: room.bufferManifest || null,
     createdAt: room.createdAt,
     expiresAt: room.expiresAt,
     maxParticipants: config.maxParticipants,
@@ -670,6 +672,139 @@ export function attachSignaling(io: Server, store: EphemeralRoomStore) {
 
         io.to(roomId).emit('room:lock-changed', { locked: currentRoom.locked });
         ack?.({ ok: true, locked: currentRoom.locked });
+      }
+    );
+
+    // --- Chunked ahead-of-playback buffer signaling (metadata ONLY; ZERO movie bytes stored on server!) ---
+    socket.on(
+      'buffer:manifest',
+      async (
+        payload: RoomSegmentManifest,
+        ack?: (res: { ok: boolean; error?: string }) => void
+      ) => {
+        const currentRoom = await store.getRoomById(roomId);
+        if (!currentRoom || currentRoom.hostParticipantId !== participantId) {
+          ack?.({ ok: false, error: 'Only the host can publish a buffer manifest.' });
+          return;
+        }
+        if (!payload?.movieSessionId || typeof payload.totalSegments !== 'number') {
+          ack?.({ ok: false, error: 'Invalid segment manifest.' });
+          return;
+        }
+        const safeManifest: RoomSegmentManifest = {
+          movieSessionId: String(payload.movieSessionId).slice(0, 80),
+          title: String(payload.title || 'Movie').slice(0, 120),
+          durationSec: Math.max(0, Number(payload.durationSec) || 0),
+          segmentDurationSec: Math.max(1, Math.min(10, Number(payload.segmentDurationSec) || 4)),
+          totalSegments: Math.max(1, Math.floor(payload.totalSegments)),
+          maxQuality:
+            payload.maxQuality === '480p' || payload.maxQuality === '720p' || payload.maxQuality === '1080p'
+              ? payload.maxQuality
+              : '720p',
+          availableTiers: Array.isArray(payload.availableTiers)
+            ? payload.availableTiers.filter(
+                (t): t is '480p' | '720p' | '1080p' => t === '480p' || t === '720p' || t === '1080p'
+              )
+            : ['720p'],
+          seekEpoch: Math.max(0, Math.floor(Number(payload.seekEpoch) || 0)),
+          mimeCodec: String(payload.mimeCodec || 'video/mp4; codecs="avc1.42E01E, mp4a.40.2"').slice(0, 120),
+          createdAt: Date.now(),
+        };
+        currentRoom.bufferManifest = safeManifest;
+        await store.saveRoom(currentRoom);
+        io.to(roomId).emit('buffer:manifest', { manifest: safeManifest });
+        ack?.({ ok: true });
+      }
+    );
+
+    socket.on(
+      'buffer:seek-epoch',
+      async (payload: { seekEpoch?: number; currentTime?: number }) => {
+        const currentRoom = await store.getRoomById(roomId);
+        if (!currentRoom || currentRoom.hostParticipantId !== participantId) return;
+        const nextEpoch = Math.max(0, Math.floor(Number(payload?.seekEpoch) || 0));
+        if (currentRoom.bufferManifest) {
+          currentRoom.bufferManifest.seekEpoch = nextEpoch;
+          await store.saveRoom(currentRoom);
+        }
+        io.to(roomId).emit('buffer:seek-epoch', {
+          seekEpoch: nextEpoch,
+          currentTime: Math.max(0, Number(payload?.currentTime) || 0),
+          serverTime: Date.now(),
+        });
+      }
+    );
+
+    socket.on(
+      'buffer:status',
+      async (payload: {
+        bufferedAheadSec?: number;
+        targetBufferSec?: number;
+        ready?: boolean;
+        bufferMode?: 'data-saver' | 'balanced' | 'smooth';
+        qualityTier?: '480p' | '720p' | '1080p' | 'auto';
+        activeTier?: '480p' | '720p' | '1080p';
+        downloadedBytes?: number;
+        downloadKbps?: number;
+        wifiOnly?: boolean;
+        pausedForCellular?: boolean;
+      }) => {
+        const currentRoom = await store.getRoomById(roomId);
+        if (!currentRoom || !currentRoom.participants[participantId]) return;
+        io.to(roomId).emit('buffer:status', {
+          participantId,
+          bufferedAheadSec: Math.max(0, Number(payload?.bufferedAheadSec) || 0),
+          targetBufferSec: Math.max(0, Number(payload?.targetBufferSec) || 60),
+          ready: Boolean(payload?.ready),
+          bufferMode: payload?.bufferMode || 'balanced',
+          qualityTier: payload?.qualityTier || 'auto',
+          activeTier: payload?.activeTier || '720p',
+          downloadedBytes: Math.max(0, Number(payload?.downloadedBytes) || 0),
+          downloadKbps: Math.max(0, Number(payload?.downloadKbps) || 0),
+          wifiOnly: Boolean(payload?.wifiOnly),
+          pausedForCellular: Boolean(payload?.pausedForCellular),
+        });
+      }
+    );
+
+    socket.on('buffer:clear', async () => {
+      const currentRoom = await store.getRoomById(roomId);
+      if (!currentRoom || currentRoom.hostParticipantId !== participantId) return;
+      currentRoom.bufferManifest = null;
+      await store.saveRoom(currentRoom);
+      io.to(roomId).emit('buffer:clear');
+    });
+
+    // Authorized room-only WebRTC DataChannel signaling for P2P chunk prefetch
+    socket.on(
+      'p2p-chunk:offer',
+      async (payload: { to?: string; sdp?: unknown }) => {
+        if (!payload?.to || !payload?.sdp) return;
+        const target = await findTargetSocket(roomId, payload.to);
+        if (target) target.emit('p2p-chunk:offer', { from: participantId, sdp: payload.sdp });
+      }
+    );
+
+    socket.on(
+      'p2p-chunk:answer',
+      async (payload: { to?: string; sdp?: unknown }) => {
+        if (!payload?.to || !payload?.sdp) return;
+        const target = await findTargetSocket(roomId, payload.to);
+        if (target) target.emit('p2p-chunk:answer', { from: participantId, sdp: payload.sdp });
+      }
+    );
+
+    socket.on(
+      'p2p-chunk:ice-candidate',
+      async (payload: { to?: string; candidate?: unknown }) => {
+        if (!payload?.to || !payload?.candidate) return;
+        const target = await findTargetSocket(roomId, payload.to);
+        if (target) {
+          target.emit('p2p-chunk:ice-candidate', {
+            from: participantId,
+            candidate: payload.candidate,
+          });
+        }
       }
     );
 

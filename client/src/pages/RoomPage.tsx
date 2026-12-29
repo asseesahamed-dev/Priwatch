@@ -30,6 +30,7 @@ import { ShareRoomModal } from '../components/ShareRoomModal';
 import { VideoTile } from '../components/VideoTile';
 import { WatchPartyPlayer } from '../components/WatchPartyPlayer';
 import { useSession } from '../context/SessionContext';
+import { useBufferChannel } from '../hooks/useBufferChannel';
 import { useWebRTCRoom } from '../hooks/useWebRTCRoom';
 import { getScreenShareSupport } from '../lib/mediaUtils';
 import {
@@ -66,6 +67,11 @@ export function RoomPage() {
   const [closeConfirmOpen, setCloseConfirmOpen] = useState(false);
   const [mobileStripCollapsed, setMobileStripCollapsed] = useState(false);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
+  const [hostDesktopMoviePath, setHostDesktopMoviePath] = useState<string | null>(null);
+  const [hostMovieTitle, setHostMovieTitle] = useState('');
+  const [hostMovieDurationSec, setHostMovieDurationSec] = useState(0);
+  const [hostMovieCurrentTime, setHostMovieCurrentTime] = useState(0);
+  const [hostMoviePlaying, setHostMoviePlaying] = useState(false);
 
   const screenSupport = useMemo(() => getScreenShareSupport(), []);
 
@@ -78,6 +84,23 @@ export function RoomPage() {
   );
 
   const room = useWebRTCRoom({ session, onClosed: handleClosed });
+
+  const hostPeer = room.participants.find((p) => p.isHost) || null;
+  const bufferChannel = useBufferChannel({
+    socket: room.socket,
+    session,
+    hostParticipantId: hostPeer?.id || null,
+    hostMoviePath: session?.isHost ? hostDesktopMoviePath : null,
+    movieTitle: hostMovieTitle || room.watchParty?.title || 'Movie',
+    movieDurationSec: hostMovieDurationSec || room.watchParty?.durationSec || 0,
+    hostMaxQuality: room.effectiveTier,
+    currentTimeSec: session?.isHost
+      ? hostMovieCurrentTime
+      : room.watchParty?.currentTime || 0,
+    isPlaying: session?.isHost
+      ? hostMoviePlaying
+      : Boolean(room.watchParty?.isPlaying),
+  });
 
   // Automatically open Watch Party view for everyone when host starts a Watch Party
   useEffect(() => {
@@ -449,10 +472,42 @@ export function RoomPage() {
                     onStopMovieStream={room.stopMovieStream}
                     onUnlockRemoteAudio={room.unlockRemoteAudio}
                     onStop={() => {
+                      bufferChannel.clearBuffer();
+                      setHostDesktopMoviePath(null);
                       room.stopWatchParty();
                       setWatchPartyViewOpen(false);
                     }}
                     onReportSyncStatus={room.reportSyncStatus}
+                    onHostDesktopMovieSelected={(filePath, title) => {
+                      setHostDesktopMoviePath(filePath);
+                      setHostMovieTitle(title);
+                    }}
+                    onHostDurationDetected={(dur) => setHostMovieDurationSec(dur)}
+                    onHostTimeUpdateNotify={(t, playing) => {
+                      setHostMovieCurrentTime(t);
+                      setHostMoviePlaying(playing);
+                    }}
+                    onHostSeekCommitNotify={(t) => bufferChannel.publishSeekEpoch(t)}
+                    hostMaxQuality={bufferChannel.manifest?.maxQuality || room.effectiveTier}
+                    participantQuality={bufferChannel.qualityTier}
+                    participantActiveQuality={bufferChannel.activeTier}
+                    onParticipantQualityChange={bufferChannel.setQualityTier}
+                    bufferMode={bufferChannel.bufferMode}
+                    onBufferModeChange={bufferChannel.setBufferMode}
+                    wifiOnly={bufferChannel.wifiOnly}
+                    onWifiOnlyChange={bufferChannel.setWifiOnly}
+                    bufferedAheadSec={bufferChannel.bufferedAheadSec}
+                    targetBufferSec={bufferChannel.targetBufferSec}
+                    bufferedBytes={bufferChannel.downloadedBytes}
+                    pausedForCellular={bufferChannel.pausedForCellular}
+                    bufferActive={Boolean(bufferChannel.manifest)}
+                    pipStream={
+                      otherParticipants[0]
+                        ? room.remoteStreams[otherParticipants[0].id]?.cameraStream || null
+                        : null
+                    }
+                    pipName={otherParticipants[0]?.displayName || ''}
+                    pipCamEnabled={Boolean(otherParticipants[0]?.camEnabled)}
                     onSwitchToScreenShare={() => {
                       setWatchPartyViewOpen(false);
                       void room.startScreenShare();

@@ -8,6 +8,47 @@ export type QualityTier = '480p' | '720p' | '1080p' | 'auto';
 
 export type ConcreteQualityTier = Exclude<QualityTier, 'auto'>;
 
+export type BufferMode = 'data-saver' | 'balanced' | 'smooth';
+
+export interface BufferModeConfig {
+  mode: BufferMode;
+  label: string;
+  description: string;
+  minInitialBufferSec: number;
+  targetBufferAheadSec: number;
+  defaultQuality: QualityTier;
+  /** Rough estimated data rate at default quality for display only (MB/min). */
+  approxMbPerMin: number;
+}
+
+export interface SegmentManifest {
+  movieSessionId: string;
+  title: string;
+  durationSec: number;
+  segmentDurationSec: number;
+  totalSegments: number;
+  maxQuality: ConcreteQualityTier;
+  availableTiers: ConcreteQualityTier[];
+  seekEpoch: number;
+  /** Init segment URL/id for fMP4 MSE playback (null for HLS MPEG-TS). */
+  mimeCodec: string;
+  createdAt: number;
+}
+
+export interface ParticipantBufferState {
+  participantId: string;
+  bufferedAheadSec: number;
+  targetBufferSec: number;
+  ready: boolean;
+  bufferMode: BufferMode;
+  qualityTier: QualityTier;
+  activeTier: ConcreteQualityTier;
+  downloadedBytes: number;
+  downloadKbps: number;
+  wifiOnly: boolean;
+  pausedForCellular: boolean;
+}
+
 export type PlatformKind = 'web' | 'desktop' | 'android';
 
 export type MovieSourceType = 'url' | 'local' | 'stream';

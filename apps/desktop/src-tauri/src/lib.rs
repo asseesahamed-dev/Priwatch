@@ -142,11 +142,150 @@ fn cleanup_transcode(state: &TranscodeState) {
             let _ = child.wait();
         }
     }
-    if let Ok(mut dir_guard) = state.output_dir.lock() {
-        if let Some(dir) = dir_guard.take() {
+    let mut dir_guard = state.output_dir.lock().ok();
+    if let Some(ref mut dg) = dir_guard {
+        if let Some(dir) = dg.take() {
             let _ = fs::remove_dir_all(dir);
         }
     }
+    let seg_cache = std::env::temp_dir().join("priwatch-seg-cache");
+    if seg_cache.is_dir() {
+        let _ = fs::remove_dir_all(seg_cache);
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SegmentRequest {
+    session_id: String,
+    input_path: String,
+    tier: String,
+    segment_index: u64,
+    segment_duration_sec: u32,
+}
+
+#[tauri::command]
+fn generate_movie_segment(
+    app: tauri::AppHandle,
+    req: SegmentRequest,
+) -> Result<Vec<u8>, String> {
+    if !Path::new(&req.input_path).is_file() {
+        return Err("Selected movie file does not exist.".to_string());
+    }
+
+    let safe_session: String = req
+        .session_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(64)
+        .collect();
+    let safe_tier = match req.tier.as_str() {
+        "480p" => "480p",
+        "1080p" => "1080p",
+        _ => "720p",
+    };
+    let seg_dur = req.segment_duration_sec.clamp(2, 10);
+
+    // Cache encoded segment on host temp disk so multiple participants share ONE encode!
+    let cache_dir = std::env::temp_dir()
+        .join("priwatch-seg-cache")
+        .join(if safe_session.is_empty() { "default" } else { &safe_session })
+        .join(safe_tier);
+    let _ = fs::create_dir_all(&cache_dir);
+    let cache_file = cache_dir.join(format!("seg_{:05}.mp4", req.segment_index));
+    if cache_file.is_file() {
+        if let Ok(bytes) = fs::read(&cache_file) {
+            if !bytes.is_empty() {
+                return Ok(bytes);
+            }
+        }
+    }
+
+    let ffmpeg = find_binary("ffmpeg", &app).ok_or_else(|| {
+        "FFmpeg is not installed. Use the full Priwatch Windows installer (with bundled FFmpeg) or install FFmpeg on PATH.".to_string()
+    })?;
+
+    let (target_h, bitrate_k, audio_k) = match safe_tier {
+        "480p" => (480, 950, 80),
+        "1080p" => (1080, 3600, 128),
+        _ => (720, 2000, 112),
+    };
+    let start_sec = req.segment_index * seg_dur as u64;
+    let maxrate_k = (bitrate_k as f64 * 1.15) as u32;
+    let bufsize_k = bitrate_k * 2;
+
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-ss",
+        &start_sec.to_string(),
+        "-i",
+        &req.input_path,
+        "-t",
+        &seg_dur.to_string(),
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-pix_fmt",
+        "yuv420p",
+        "-vf",
+        &format!("scale=-2:'min({target_h},ih)'"),
+        "-r",
+        "24",
+        "-g",
+        "48",
+        "-keyint_min",
+        "48",
+        "-sc_threshold",
+        "0",
+        "-b:v",
+        &format!("{bitrate_k}k"),
+        "-maxrate",
+        &format!("{maxrate_k}k"),
+        "-bufsize",
+        &format!("{bufsize_k}k"),
+        "-c:a",
+        "aac",
+        "-ac",
+        "2",
+        "-ar",
+        "48000",
+        "-b:a",
+        &format!("{audio_k}k"),
+        "-movflags",
+        "frag_keyframe+empty_moov+default_base_moof",
+        "-f",
+        "mp4",
+        "-y",
+    ])
+    .arg(&cache_file)
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped());
+
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let output = cmd
+        .output()
+        .map_err(|e| format!("Failed to execute FFmpeg segmenter: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("FFmpeg segment encoding failed: {}", stderr.trim()));
+    }
+
+    fs::read(&cache_file).map_err(|e| format!("Could not read generated segment: {e}"))
+}
+
+#[tauri::command]
+fn clear_segment_cache() -> Result<(), String> {
+    let seg_cache = std::env::temp_dir().join("priwatch-seg-cache");
+    if seg_cache.is_dir() {
+        let _ = fs::remove_dir_all(seg_cache);
+    }
+    Ok(())
 }
 
 fn guess_video_mime(path: &Path) -> &'static str {
@@ -725,7 +864,9 @@ pub fn run() {
             check_ffmpeg_available,
             probe_movie_file,
             start_movie_transcode,
-            stop_movie_transcode
+            stop_movie_transcode,
+            generate_movie_segment,
+            clear_segment_cache
         ])
         .on_window_event(|window, event| {
             if matches!(event, WindowEvent::Destroyed) {

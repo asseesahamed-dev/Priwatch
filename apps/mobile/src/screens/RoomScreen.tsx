@@ -12,6 +12,7 @@ import {
   ScrollView,
   StatusBar,
   StyleSheet,
+  Switch,
   Text,
   View,
 } from 'react-native';
@@ -32,6 +33,7 @@ import {
   ChevronUp,
   Crown,
   Film,
+  Gauge,
   Info,
   Lock,
   Maximize2,
@@ -49,6 +51,14 @@ import {
 } from 'lucide-react-native';
 import { io, type Socket } from 'socket.io-client';
 import { SERVER_URL } from '../config';
+import {
+  MOBILE_BUFFER_MODES,
+  MobileEphemeralCache,
+  getAllowedMobileTiers,
+  type MobileBufferMode,
+  type MobileConcreteQuality,
+  type MobileQualityTier,
+} from '../lib/mobileBufferCache';
 import type { ClosedReason, Participant, RoomSession, WatchPartyState } from '../types';
 
 interface RoomScreenProps {
@@ -77,6 +87,12 @@ export function RoomScreen({ session, onClosed }: RoomScreenProps) {
   const [isLandscape, setIsLandscape] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [fitMode, setFitMode] = useState<'contain' | 'cover'>('contain');
+  const [pipDismissed, setPipDismissed] = useState(false);
+  const [showBufferModal, setShowBufferModal] = useState(false);
+  const [bufferMode, setBufferMode] = useState<MobileBufferMode>('balanced');
+  const [qualityTier, setQualityTier] = useState<MobileQualityTier>('auto');
+  const [hostMaxQuality, setHostMaxQuality] = useState<MobileConcreteQuality>('1080p');
+  const [wifiOnly, setWifiOnly] = useState(false);
   const [controlsVisible, setControlsVisible] = useState(true);
   const [stripCollapsed, setStripCollapsed] = useState(false);
   const [showParticipants, setShowParticipants] = useState(false);
@@ -94,6 +110,7 @@ export function RoomScreen({ session, onClosed }: RoomScreenProps) {
   const videoRef = useRef<Video | null>(null);
   const closingRef = useRef(false);
   const hideControlsTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mobileCacheRef = useRef(new MobileEphemeralCache());
   const onClosedRef = useRef(onClosed);
   onClosedRef.current = onClosed;
 
@@ -217,6 +234,16 @@ export function RoomScreen({ session, onClosed }: RoomScreenProps) {
       socket.on('watch-party:stopped', () => {
         setWatchParty(null);
         setLocalMovieUri(null);
+        mobileCacheRef.current.clear();
+      });
+      socket.on('buffer:manifest', (payload: { manifest?: { maxQuality?: MobileConcreteQuality } }) => {
+        const maxQ = payload?.manifest?.maxQuality;
+        if (maxQ === '480p' || maxQ === '720p' || maxQ === '1080p') {
+          setHostMaxQuality(maxQ);
+        }
+      });
+      socket.on('buffer:clear', () => {
+        mobileCacheRef.current.clear();
       });
       socket.on('room:lock-changed', (payload: { locked: boolean }) => {
         setRoomLocked(payload.locked);
@@ -352,6 +379,7 @@ export function RoomScreen({ session, onClosed }: RoomScreenProps) {
     return () => {
       cancelled = true;
       closingRef.current = true;
+      mobileCacheRef.current.clear();
       sub.remove();
       void ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.PORTRAIT_UP).catch(() => {});
       void lkRoomRef.current?.disconnect();
@@ -409,6 +437,7 @@ export function RoomScreen({ session, onClosed }: RoomScreenProps) {
   const exitFullscreen = useCallback(async () => {
     clearHideTimer();
     setIsFullscreen(false);
+    setPipDismissed(false);
     setControlsVisible(true);
     setIsLandscape(false);
     await ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.PORTRAIT_UP).catch(() => {});
@@ -524,6 +553,8 @@ export function RoomScreen({ session, onClosed }: RoomScreenProps) {
   }
   const allParticipants = Array.from(mergedParticipantsMap.values());
   const otherParticipants = allParticipants.filter((p) => p.id !== session.participantId);
+  const pipParticipant = otherParticipants[0] || null;
+  const pipTrack = pipParticipant ? remoteCamTracks[pipParticipant.id] : null;
   const showMovieStage = Boolean(remoteMovieTrack || watchParty?.active || localMovieUri);
 
   return (
@@ -549,6 +580,11 @@ export function RoomScreen({ session, onClosed }: RoomScreenProps) {
           </View>
 
           <View style={styles.headerActions}>
+            {!session.isHost && (
+              <Pressable style={styles.headerBtn} onPress={() => setShowBufferModal(true)}>
+                <Gauge color="#34d399" size={17} />
+              </Pressable>
+            )}
             <Pressable
               style={styles.fitBtn}
               onPress={() => setFitMode((m) => (m === 'contain' ? 'cover' : 'contain'))}
@@ -641,6 +677,19 @@ export function RoomScreen({ session, onClosed }: RoomScreenProps) {
                 <Text style={styles.fsStatusDot}>{connected ? '●' : '○'}</Text>
               </View>
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                {!session.isHost && (
+                  <Pressable
+                    style={styles.fsExitBtn}
+                    onPress={() => {
+                      revealControlsTemporarily();
+                      setShowBufferModal(true);
+                    }}
+                  >
+                    <Text style={styles.fsExitText}>
+                      {qualityTier === 'auto' ? 'Auto' : qualityTier}
+                    </Text>
+                  </Pressable>
+                )}
                 <Pressable
                   style={styles.fsExitBtn}
                   onPress={() => {
@@ -728,6 +777,45 @@ export function RoomScreen({ session, onClosed }: RoomScreenProps) {
               </Pressable>
             </View>
           </>
+        )}
+
+        {/* Fullscreen bottom-right ~5cm x 5cm participant PiP popup with X close button */}
+        {isFullscreen && pipParticipant && !pipDismissed && (
+          <View style={styles.pipCard}>
+            {pipTrack && pipParticipant.camEnabled !== false ? (
+              <VideoView
+                key={`pip-${pipTrack.sid || pipParticipant.id}`}
+                style={styles.pipVideo}
+                videoTrack={pipTrack}
+                mirror={false}
+                objectFit="cover"
+                zOrder={2}
+              />
+            ) : (
+              <View style={styles.pipFallback}>
+                <Text style={styles.pipInitials}>{getInitials(pipParticipant.displayName)}</Text>
+              </View>
+            )}
+            <Pressable
+              style={styles.pipCloseBtn}
+              onPress={() => setPipDismissed(true)}
+            >
+              <X color="#fff" size={14} />
+            </Pressable>
+            <View style={styles.pipNameBar}>
+              <Text style={styles.pipName} numberOfLines={1}>
+                {pipParticipant.displayName}
+              </Text>
+            </View>
+          </View>
+        )}
+        {isFullscreen && pipParticipant && pipDismissed && (
+          <Pressable
+            style={styles.pipReopenBtn}
+            onPress={() => setPipDismissed(false)}
+          >
+            <Text style={styles.pipReopenText}>Show {pipParticipant.displayName}</Text>
+          </Pressable>
         )}
       </Pressable>
 
@@ -833,6 +921,67 @@ export function RoomScreen({ session, onClosed }: RoomScreenProps) {
           </Pressable>
         </View>
       )}
+
+      {/* Quality & Data Saver Buffering Modal (participants) */}
+      <Modal visible={showBufferModal} transparent animationType="fade" onRequestClose={() => setShowBufferModal(false)}>
+        <View style={styles.modalBackdrop}>
+          <View style={styles.modalCard}>
+            <View style={styles.modalHeader}>
+              <Text style={styles.modalTitle}>Quality &amp; Buffering</Text>
+              <Pressable onPress={() => setShowBufferModal(false)}>
+                <X color="#94a3b8" size={20} />
+              </Pressable>
+            </View>
+
+            <Text style={styles.metaLabel}>VIDEO QUALITY (HOST MAX: {hostMaxQuality.toUpperCase()})</Text>
+            <View style={styles.pillRow}>
+              <Pressable
+                style={[styles.qPill, qualityTier === 'auto' && styles.qPillActive]}
+                onPress={() => setQualityTier('auto')}
+              >
+                <Text style={styles.qPillText}>Auto</Text>
+              </Pressable>
+              {getAllowedMobileTiers(hostMaxQuality).map((t) => (
+                <Pressable
+                  key={t}
+                  style={[styles.qPill, qualityTier === t && styles.qPillActive]}
+                  onPress={() => setQualityTier(t)}
+                >
+                  <Text style={styles.qPillText}>{t}</Text>
+                </Pressable>
+              ))}
+            </View>
+
+            <Text style={styles.metaLabel}>BUFFERING &amp; DATA SAVER MODE</Text>
+            {MOBILE_BUFFER_MODES.map((m) => (
+              <Pressable
+                key={m.mode}
+                style={[styles.bufOption, bufferMode === m.mode && styles.bufOptionActive]}
+                onPress={() => {
+                  setBufferMode(m.mode);
+                  if (m.mode === 'data-saver') setQualityTier('480p');
+                }}
+              >
+                <View style={{ flexDirection: 'row', justifyContent: 'space-between' }}>
+                  <Text style={styles.bufTitle}>{m.label}</Text>
+                  <Text style={styles.bufRate}>~{m.approxMbPerMin} MB/min</Text>
+                </View>
+                <Text style={styles.bufDesc}>{m.desc}</Text>
+              </Pressable>
+            ))}
+
+            <View style={styles.wifiRow}>
+              <Text style={styles.bufTitle}>Wi-Fi only pre-buffer</Text>
+              <Switch
+                value={wifiOnly}
+                onValueChange={setWifiOnly}
+                trackColor={{ false: '#334155', true: '#4f46e5' }}
+                thumbColor="#ffffff"
+              />
+            </View>
+          </View>
+        </View>
+      </Modal>
 
       {/* Room Info Modal */}
       <Modal visible={showRoomInfo} transparent animationType="fade" onRequestClose={() => setShowRoomInfo(false)}>
@@ -1065,6 +1214,94 @@ const styles = StyleSheet.create({
     backgroundColor: 'rgba(30,41,59,0.9)',
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  pipCard: {
+    position: 'absolute',
+    bottom: 78,
+    right: 14,
+    width: 140,
+    height: 140,
+    borderRadius: 16,
+    overflow: 'hidden',
+    backgroundColor: '#0d1322',
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.25)',
+    zIndex: 30,
+  },
+  pipVideo: { width: '100%', height: '100%' },
+  pipFallback: {
+    flex: 1,
+    backgroundColor: '#312e81',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  pipInitials: { color: '#fff', fontSize: 28, fontWeight: '700' },
+  pipCloseBtn: {
+    position: 'absolute',
+    top: 6,
+    right: 6,
+    width: 26,
+    height: 26,
+    borderRadius: 13,
+    backgroundColor: 'rgba(0,0,0,0.75)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    zIndex: 35,
+  },
+  pipNameBar: {
+    position: 'absolute',
+    bottom: 0,
+    left: 0,
+    right: 0,
+    backgroundColor: 'rgba(0,0,0,0.65)',
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+  },
+  pipName: { color: '#fff', fontSize: 10, fontWeight: '600' },
+  pipReopenBtn: {
+    position: 'absolute',
+    bottom: 78,
+    right: 14,
+    backgroundColor: 'rgba(9,13,22,0.8)',
+    borderRadius: 999,
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.2)',
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    zIndex: 30,
+  },
+  pipReopenText: { color: '#e2e8f0', fontSize: 11, fontWeight: '600' },
+  pillRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 8, marginBottom: 14 },
+  qPill: {
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderRadius: 999,
+    backgroundColor: '#090d16',
+    borderWidth: 1,
+    borderColor: '#334155',
+  },
+  qPillActive: { backgroundColor: '#4f46e5', borderColor: '#6366f1' },
+  qPillText: { color: '#fff', fontSize: 12, fontWeight: '700' },
+  bufOption: {
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: '#1e293b',
+    backgroundColor: '#090d16',
+    padding: 12,
+    marginTop: 8,
+  },
+  bufOptionActive: { borderColor: '#6366f1', backgroundColor: 'rgba(79,70,229,0.18)' },
+  bufTitle: { color: '#fff', fontSize: 13, fontWeight: '700' },
+  bufRate: { color: '#34d399', fontSize: 11, fontWeight: '600' },
+  bufDesc: { color: '#94a3b8', fontSize: 11, marginTop: 3 },
+  wifiRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginTop: 14,
+    paddingTop: 12,
+    borderTopWidth: 1,
+    borderTopColor: '#1e293b',
   },
   modalBackdrop: {
     flex: 1,
