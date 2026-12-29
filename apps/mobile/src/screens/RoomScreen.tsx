@@ -3,12 +3,14 @@ import {
   ActivityIndicator,
   Alert,
   AppState,
+  BackHandler,
   Image,
   Modal,
   PermissionsAndroid,
   Platform,
   Pressable,
   ScrollView,
+  StatusBar,
   StyleSheet,
   Text,
   View,
@@ -73,6 +75,8 @@ export function RoomScreen({ session, onClosed }: RoomScreenProps) {
   const [roomLocked, setRoomLocked] = useState(false);
   const [connected, setConnected] = useState(false);
   const [isLandscape, setIsLandscape] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [controlsVisible, setControlsVisible] = useState(true);
   const [stripCollapsed, setStripCollapsed] = useState(false);
   const [showParticipants, setShowParticipants] = useState(false);
   const [showRoomInfo, setShowRoomInfo] = useState(false);
@@ -87,6 +91,7 @@ export function RoomScreen({ session, onClosed }: RoomScreenProps) {
   const lkRoomRef = useRef<LiveKitRoom | null>(null);
   const videoRef = useRef<Video | null>(null);
   const closingRef = useRef(false);
+  const hideControlsTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const requestAndroidPermissions = useCallback(async () => {
     if (Platform.OS !== 'android') return true;
@@ -201,8 +206,23 @@ export function RoomScreen({ session, onClosed }: RoomScreenProps) {
       // Connect to LiveKit Cloud SFU for real-time audio, camera & movie streaming!
       if (session.mediaMode === 'livekit' && session.livekitUrl && session.livekitToken) {
         try {
+          // Configure Android audio for movie playback (preserves full dialogue + music, avoids voice-call DSP distortion!)
+          await AudioSession.configureAudio({
+            android: {
+              preferredOutputList: ['bluetooth', 'headset', 'speaker', 'earpiece'],
+              audioTypeOptions: {
+                manageAudioFocus: true,
+                audioMode: 'normal',
+                audioFocusMode: 'gain',
+                audioStreamType: 'music',
+                audioAttributesUsageType: 'media',
+                audioAttributesContentType: 'movie',
+                forceHandleAudioRouting: true,
+              },
+            },
+          });
           await AudioSession.startAudioSession();
-          const lkRoom = new LiveKitRoom({ adaptiveStream: true, dynacast: true });
+          const lkRoom = new LiveKitRoom({ adaptiveStream: false, dynacast: false });
           lkRoomRef.current = lkRoom;
 
           lkRoom.on(RoomEvent.TrackSubscribed, () => syncLivekitTracks(lkRoom));
@@ -280,14 +300,81 @@ export function RoomScreen({ session, onClosed }: RoomScreenProps) {
     }
   };
 
+  const clearHideTimer = useCallback(() => {
+    if (hideControlsTimerRef.current) {
+      clearTimeout(hideControlsTimerRef.current);
+      hideControlsTimerRef.current = null;
+    }
+  }, []);
+
+  const scheduleHideControls = useCallback(() => {
+    clearHideTimer();
+    hideControlsTimerRef.current = setTimeout(() => {
+      setControlsVisible(false);
+    }, 4000);
+  }, [clearHideTimer]);
+
+  const revealControlsTemporarily = useCallback(() => {
+    setControlsVisible(true);
+    if (isFullscreen) {
+      scheduleHideControls();
+    }
+  }, [isFullscreen, scheduleHideControls]);
+
+  const exitFullscreen = useCallback(async () => {
+    clearHideTimer();
+    setIsFullscreen(false);
+    setControlsVisible(true);
+    setIsLandscape(false);
+    await ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.PORTRAIT_UP).catch(() => {});
+  }, [clearHideTimer]);
+
+  const toggleFullscreen = useCallback(async () => {
+    if (isFullscreen) {
+      await exitFullscreen();
+    } else {
+      setIsFullscreen(true);
+      setIsLandscape(true);
+      setControlsVisible(true);
+      scheduleHideControls();
+      await ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.LANDSCAPE).catch(() => {});
+    }
+  }, [exitFullscreen, isFullscreen, scheduleHideControls]);
+
+  const handleFullscreenStagePress = useCallback(() => {
+    if (!isFullscreen) return;
+    if (controlsVisible) {
+      clearHideTimer();
+      setControlsVisible(false);
+    } else {
+      setControlsVisible(true);
+      scheduleHideControls();
+    }
+  }, [clearHideTimer, controlsVisible, isFullscreen, scheduleHideControls]);
+
+  // Clear auto-hide timer when leaving fullscreen or unmounting
+  useEffect(() => {
+    if (!isFullscreen) {
+      clearHideTimer();
+      setControlsVisible(true);
+    }
+    return () => clearHideTimer();
+  }, [clearHideTimer, isFullscreen]);
+
+  // Exit fullscreen cleanly on Android hardware back button
+  useEffect(() => {
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (isFullscreen) {
+        void exitFullscreen();
+        return true;
+      }
+      return false;
+    });
+    return () => sub.remove();
+  }, [exitFullscreen, isFullscreen]);
+
   const toggleOrientation = async () => {
-    const next = !isLandscape;
-    setIsLandscape(next);
-    await ScreenOrientation.lockAsync(
-      next
-        ? ScreenOrientation.OrientationLock.LANDSCAPE
-        : ScreenOrientation.OrientationLock.PORTRAIT_UP
-    );
+    await toggleFullscreen();
   };
 
   const handleHostPickMovie = async () => {
@@ -336,44 +423,48 @@ export function RoomScreen({ session, onClosed }: RoomScreenProps) {
 
   return (
     <View style={styles.root}>
-      {/* Top Bar */}
-      <View style={styles.header}>
-        <View style={styles.headerLeft}>
-          <Image source={require('../../assets/priwatch-logo.jpg')} style={styles.headerLogo} />
-          <View>
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-              <Text style={styles.roomTitle} numberOfLines={1}>
-                {session.roomName}
+      <StatusBar hidden={isFullscreen} animated />
+
+      {/* Top Bar (hidden in fullscreen so shared screen/movie fills 100% of mobile screen) */}
+      {!isFullscreen && (
+        <View style={styles.header}>
+          <View style={styles.headerLeft}>
+            <Image source={require('../../assets/priwatch-logo.jpg')} style={styles.headerLogo} />
+            <View>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                <Text style={styles.roomTitle} numberOfLines={1}>
+                  {session.roomName}
+                </Text>
+                {roomLocked && <Lock color="#fbbf24" size={13} />}
+              </View>
+              <Text style={styles.statusText}>
+                {connected ? '● Connected' : '○ Reconnecting…'} · {participants.length || 1} in room
               </Text>
-              {roomLocked && <Lock color="#fbbf24" size={13} />}
             </View>
-            <Text style={styles.statusText}>
-              {connected ? '● Connected' : '○ Reconnecting…'} · {participants.length || 1} in room
-            </Text>
+          </View>
+
+          <View style={styles.headerActions}>
+            <Pressable style={styles.headerBtn} onPress={() => void toggleOrientation()}>
+              {isLandscape ? <Minimize2 color="#cbd5e1" size={17} /> : <Maximize2 color="#cbd5e1" size={17} />}
+            </Pressable>
+            <Pressable style={styles.headerBtn} onPress={() => setShowRoomInfo(true)}>
+              <Info color="#a5b4fc" size={17} />
+            </Pressable>
+            <Pressable style={styles.headerBtn} onPress={() => setShowParticipants(true)}>
+              <Users color="#cbd5e1" size={17} />
+            </Pressable>
           </View>
         </View>
+      )}
 
-        <View style={styles.headerActions}>
-          <Pressable style={styles.headerBtn} onPress={() => void toggleOrientation()}>
-            {isLandscape ? <Minimize2 color="#cbd5e1" size={17} /> : <Maximize2 color="#cbd5e1" size={17} />}
-          </Pressable>
-          <Pressable style={styles.headerBtn} onPress={() => setShowRoomInfo(true)}>
-            <Info color="#a5b4fc" size={17} />
-          </Pressable>
-          <Pressable style={styles.headerBtn} onPress={() => setShowParticipants(true)}>
-            <Users color="#cbd5e1" size={17} />
-          </Pressable>
-        </View>
-      </View>
-
-      {mediaNotice && (
+      {!isFullscreen && mediaNotice && (
         <View style={styles.noticeBar}>
           <Text style={styles.noticeText}>{mediaNotice}</Text>
         </View>
       )}
 
-      {/* Main Movie Stage (Full-screen priority for Watch Party!) */}
-      <View style={styles.stage}>
+      {/* Main Movie Stage (100% full screen edge-to-edge when fullscreen is active; tap to show/hide controls!) */}
+      <Pressable style={styles.stage} onPress={handleFullscreenStagePress}>
         {remoteMovieTrack ? (
           <VideoView
             style={styles.fullVideo}
@@ -386,7 +477,7 @@ export function RoomScreen({ session, onClosed }: RoomScreenProps) {
             source={{ uri: localMovieUri }}
             style={styles.fullVideo}
             resizeMode={ResizeMode.CONTAIN}
-            useNativeControls
+            useNativeControls={!isFullscreen || controlsVisible}
             shouldPlay
             isMuted={speakerMuted}
           />
@@ -396,7 +487,7 @@ export function RoomScreen({ session, onClosed }: RoomScreenProps) {
             source={{ uri: watchParty.url }}
             style={styles.fullVideo}
             resizeMode={ResizeMode.CONTAIN}
-            useNativeControls={!session.isHost ? false : true}
+            useNativeControls={!session.isHost ? false : !isFullscreen || controlsVisible}
             shouldPlay={watchParty.isPlaying}
             isMuted={speakerMuted}
           />
@@ -424,92 +515,185 @@ export function RoomScreen({ session, onClosed }: RoomScreenProps) {
             )}
           </View>
         )}
-      </View>
 
-      {/* Collapsible Horizontal Participant Strip */}
-      <View style={styles.strip}>
-        <Pressable style={styles.stripHeader} onPress={() => setStripCollapsed((v) => !v)}>
-          <Text style={styles.stripTitle}>
-            You &amp; Participants ({otherParticipants.length})
-          </Text>
-          {stripCollapsed ? <ChevronUp color="#94a3b8" size={16} /> : <ChevronDown color="#94a3b8" size={16} />}
-        </Pressable>
-
-        {!stripCollapsed && (
-          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.stripScroll}>
-            {/* Self card */}
-            <View style={styles.thumbCard}>
-              {camEnabled && localCamTrack ? (
-                <VideoView style={styles.thumbVideo} videoTrack={localCamTrack} mirror objectFit="cover" />
-              ) : (
-                <View style={styles.avatarCircle}>
-                  <Text style={styles.avatarText}>{getInitials(session.displayName)}</Text>
-                </View>
-              )}
-              <Text style={styles.thumbName} numberOfLines={1}>
-                {session.displayName} (You)
-              </Text>
+        {/* Fullscreen Overlay Controls — auto-hide after 4 seconds; tap anywhere on video to bring them back */}
+        {isFullscreen && controlsVisible && (
+          <>
+            <View style={styles.fsTopBar}>
+              <View style={styles.fsRoomBadge}>
+                <Text style={styles.fsRoomTitle} numberOfLines={1}>
+                  {session.roomName}
+                </Text>
+                <Text style={styles.fsStatusDot}>{connected ? '●' : '○'}</Text>
+              </View>
+              <Pressable
+                style={styles.fsExitBtn}
+                onPress={() => void exitFullscreen()}
+              >
+                <Minimize2 color="#fff" size={18} />
+                <Text style={styles.fsExitText}>Exit</Text>
+              </Pressable>
             </View>
 
-            {otherParticipants.map((p) => {
-              const track = remoteCamTracks[p.id];
-              return (
-                <View key={p.id} style={styles.thumbCard}>
-                  {p.camEnabled && track ? (
-                    <VideoView style={styles.thumbVideo} videoTrack={track} objectFit="cover" />
-                  ) : (
-                    <View style={[styles.avatarCircle, { backgroundColor: '#312e81' }]}>
-                      <Text style={styles.avatarText}>{getInitials(p.displayName)}</Text>
-                    </View>
-                  )}
-                  <Text style={styles.thumbName} numberOfLines={1}>
-                    {p.isHost ? '👑 ' : ''}
-                    {p.displayName}
-                  </Text>
-                </View>
-              );
-            })}
-          </ScrollView>
+            <View style={styles.fsBottomBar}>
+              <Pressable
+                style={[styles.fsCtrlBtn, !micEnabled && styles.ctrlDanger]}
+                onPress={() => {
+                  revealControlsTemporarily();
+                  void toggleMic();
+                }}
+              >
+                {micEnabled ? <Mic color="#fff" size={20} /> : <MicOff color="#fff" size={20} />}
+              </Pressable>
+
+              <Pressable
+                style={[styles.fsCtrlBtn, !camEnabled && styles.ctrlDanger]}
+                onPress={() => {
+                  revealControlsTemporarily();
+                  void toggleCam();
+                }}
+              >
+                {camEnabled ? <VideoIcon color="#fff" size={20} /> : <VideoOff color="#fff" size={20} />}
+              </Pressable>
+
+              <Pressable
+                style={[styles.fsCtrlBtn, speakerMuted && styles.ctrlWarn]}
+                onPress={() => {
+                  revealControlsTemporarily();
+                  void toggleSpeaker();
+                }}
+              >
+                {speakerMuted ? <VolumeX color="#fff" size={20} /> : <Volume2 color="#fff" size={20} />}
+              </Pressable>
+
+              {session.isHost && (
+                <Pressable
+                  style={styles.fsCtrlBtn}
+                  onPress={() => {
+                    revealControlsTemporarily();
+                    void handleHostPickMovie();
+                  }}
+                >
+                  <Film color="#a5b4fc" size={20} />
+                </Pressable>
+              )}
+
+              <Pressable
+                style={styles.fsCtrlBtn}
+                onPress={() => {
+                  revealControlsTemporarily();
+                  setShowParticipants(true);
+                }}
+              >
+                <Users color="#fff" size={20} />
+              </Pressable>
+
+              <Pressable
+                style={styles.fsCtrlBtn}
+                onPress={() => void exitFullscreen()}
+              >
+                <Minimize2 color="#fff" size={20} />
+              </Pressable>
+
+              <Pressable
+                style={[styles.fsCtrlBtn, styles.ctrlDanger]}
+                onPress={handleLeaveOrClose}
+              >
+                <PhoneOff color="#fff" size={20} />
+              </Pressable>
+            </View>
+          </>
         )}
-      </View>
+      </Pressable>
 
-      {/* Touch-Friendly Bottom Toolbar */}
-      <View style={styles.toolbar}>
-        <Pressable
-          style={[styles.ctrlBtn, !micEnabled && styles.ctrlDanger]}
-          onPress={() => void toggleMic()}
-        >
-          {micEnabled ? <Mic color="#fff" size={22} /> : <MicOff color="#fff" size={22} />}
-        </Pressable>
-
-        <Pressable
-          style={[styles.ctrlBtn, !camEnabled && styles.ctrlDanger]}
-          onPress={() => void toggleCam()}
-        >
-          {camEnabled ? <VideoIcon color="#fff" size={22} /> : <VideoOff color="#fff" size={22} />}
-        </Pressable>
-
-        <Pressable
-          style={[styles.ctrlBtn, speakerMuted && styles.ctrlWarn]}
-          onPress={() => void toggleSpeaker()}
-        >
-          {speakerMuted ? <VolumeX color="#fff" size={22} /> : <Volume2 color="#fff" size={22} />}
-        </Pressable>
-
-        {session.isHost && (
-          <Pressable style={styles.ctrlBtn} onPress={() => void handleHostPickMovie()}>
-            <Film color="#a5b4fc" size={22} />
+      {/* Collapsible Horizontal Participant Strip (hidden in fullscreen) */}
+      {!isFullscreen && (
+        <View style={styles.strip}>
+          <Pressable style={styles.stripHeader} onPress={() => setStripCollapsed((v) => !v)}>
+            <Text style={styles.stripTitle}>
+              You &amp; Participants ({otherParticipants.length})
+            </Text>
+            {stripCollapsed ? <ChevronUp color="#94a3b8" size={16} /> : <ChevronDown color="#94a3b8" size={16} />}
           </Pressable>
-        )}
 
-        <Pressable style={styles.ctrlBtn} onPress={() => setShowParticipants(true)}>
-          <Users color="#fff" size={22} />
-        </Pressable>
+          {!stripCollapsed && (
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.stripScroll}>
+              {/* Self card */}
+              <View style={styles.thumbCard}>
+                {camEnabled && localCamTrack ? (
+                  <VideoView style={styles.thumbVideo} videoTrack={localCamTrack} mirror objectFit="cover" />
+                ) : (
+                  <View style={styles.avatarCircle}>
+                    <Text style={styles.avatarText}>{getInitials(session.displayName)}</Text>
+                  </View>
+                )}
+                <Text style={styles.thumbName} numberOfLines={1}>
+                  {session.displayName} (You)
+                </Text>
+              </View>
 
-        <Pressable style={[styles.ctrlBtn, styles.ctrlDanger]} onPress={handleLeaveOrClose}>
-          <PhoneOff color="#fff" size={22} />
-        </Pressable>
-      </View>
+              {otherParticipants.map((p) => {
+                const track = remoteCamTracks[p.id];
+                return (
+                  <View key={p.id} style={styles.thumbCard}>
+                    {p.camEnabled && track ? (
+                      <VideoView style={styles.thumbVideo} videoTrack={track} objectFit="cover" />
+                    ) : (
+                      <View style={[styles.avatarCircle, { backgroundColor: '#312e81' }]}>
+                        <Text style={styles.avatarText}>{getInitials(p.displayName)}</Text>
+                      </View>
+                    )}
+                    <Text style={styles.thumbName} numberOfLines={1}>
+                      {p.isHost ? '👑 ' : ''}
+                      {p.displayName}
+                    </Text>
+                  </View>
+                );
+              })}
+            </ScrollView>
+          )}
+        </View>
+      )}
+
+      {/* Touch-Friendly Bottom Toolbar (hidden in fullscreen — replaced by auto-hiding floating bar) */}
+      {!isFullscreen && (
+        <View style={styles.toolbar}>
+          <Pressable
+            style={[styles.ctrlBtn, !micEnabled && styles.ctrlDanger]}
+            onPress={() => void toggleMic()}
+          >
+            {micEnabled ? <Mic color="#fff" size={22} /> : <MicOff color="#fff" size={22} />}
+          </Pressable>
+
+          <Pressable
+            style={[styles.ctrlBtn, !camEnabled && styles.ctrlDanger]}
+            onPress={() => void toggleCam()}
+          >
+            {camEnabled ? <VideoIcon color="#fff" size={22} /> : <VideoOff color="#fff" size={22} />}
+          </Pressable>
+
+          <Pressable
+            style={[styles.ctrlBtn, speakerMuted && styles.ctrlWarn]}
+            onPress={() => void toggleSpeaker()}
+          >
+            {speakerMuted ? <VolumeX color="#fff" size={22} /> : <Volume2 color="#fff" size={22} />}
+          </Pressable>
+
+          {session.isHost && (
+            <Pressable style={styles.ctrlBtn} onPress={() => void handleHostPickMovie()}>
+              <Film color="#a5b4fc" size={22} />
+            </Pressable>
+          )}
+
+          <Pressable style={styles.ctrlBtn} onPress={() => setShowParticipants(true)}>
+            <Users color="#fff" size={22} />
+          </Pressable>
+
+          <Pressable style={[styles.ctrlBtn, styles.ctrlDanger]} onPress={handleLeaveOrClose}>
+            <PhoneOff color="#fff" size={22} />
+          </Pressable>
+        </View>
+      )}
 
       {/* Room Info Modal */}
       <Modal visible={showRoomInfo} transparent animationType="fade" onRequestClose={() => setShowRoomInfo(false)}>
@@ -676,6 +860,64 @@ const styles = StyleSheet.create({
   },
   ctrlDanger: { backgroundColor: '#e11d48' },
   ctrlWarn: { backgroundColor: '#d97706' },
+  fsTopBar: {
+    position: 'absolute',
+    top: 14,
+    left: 16,
+    right: 16,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    zIndex: 20,
+  },
+  fsRoomBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    backgroundColor: 'rgba(9,13,22,0.72)',
+    paddingHorizontal: 14,
+    paddingVertical: 7,
+    borderRadius: 999,
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.14)',
+  },
+  fsRoomTitle: { color: '#fff', fontSize: 13, fontWeight: '700', maxWidth: 220 },
+  fsStatusDot: { color: '#34d399', fontSize: 11 },
+  fsExitBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    backgroundColor: 'rgba(9,13,22,0.72)',
+    paddingHorizontal: 14,
+    paddingVertical: 7,
+    borderRadius: 999,
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.14)',
+  },
+  fsExitText: { color: '#fff', fontSize: 12, fontWeight: '600' },
+  fsBottomBar: {
+    position: 'absolute',
+    bottom: 18,
+    alignSelf: 'center',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    backgroundColor: 'rgba(9,13,22,0.78)',
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    borderRadius: 999,
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.14)',
+    zIndex: 20,
+  },
+  fsCtrlBtn: {
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    backgroundColor: 'rgba(30,41,59,0.9)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   modalBackdrop: {
     flex: 1,
     backgroundColor: 'rgba(0,0,0,0.7)',

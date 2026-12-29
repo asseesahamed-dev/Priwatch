@@ -81,6 +81,7 @@ export function WatchPartyPlayer({
   const localObjectUrlRef = useRef<string | null>(null);
   const capturedStreamRef = useRef<MediaStream | null>(null);
   const capturedSourceUrlRef = useRef<string>('');
+  const audioCtxRef = useRef<AudioContext | null>(null);
   const audioPollTimerRef = useRef<number | null>(null);
   const attachedMovieVideoSigRef = useRef<string>('');
   const attachedMovieAudioSigRef = useRef<string>('');
@@ -132,6 +133,10 @@ export function WatchPartyPlayer({
         window.clearInterval(audioPollTimerRef.current);
         audioPollTimerRef.current = null;
       }
+      if (audioCtxRef.current) {
+        void audioCtxRef.current.close().catch(() => {});
+        audioCtxRef.current = null;
+      }
       capturedStreamRef.current = null;
       capturedSourceUrlRef.current = '';
     };
@@ -143,6 +148,10 @@ export function WatchPartyPlayer({
       if (audioPollTimerRef.current) {
         window.clearInterval(audioPollTimerRef.current);
         audioPollTimerRef.current = null;
+      }
+      if (audioCtxRef.current) {
+        void audioCtxRef.current.close().catch(() => {});
+        audioCtxRef.current = null;
       }
       setLocalFileUrl(null);
       setIsDesktopLocalStream(false);
@@ -219,6 +228,75 @@ export function WatchPartyPlayer({
     }
   };
 
+  /**
+   * Properly downmixes 5.1/7.1 surround movie audio into clean 2.0 stereo so the
+   * Center channel (actors' voices/dialogue!) is folded loud & clear into BOTH L and R
+   * instead of being dropped or phase-cancelled while only background music plays.
+   * Does NOT connect to audioCtx.destination so the host hears zero echo.
+   */
+  const buildDialogueSafeStereoStream = (
+    videoTrack: MediaStreamTrack,
+    rawAudioTrack: MediaStreamTrack | undefined
+  ): MediaStream => {
+    if (!rawAudioTrack) return new MediaStream([videoTrack]);
+    try {
+      if (audioCtxRef.current) {
+        void audioCtxRef.current.close().catch(() => {});
+        audioCtxRef.current = null;
+      }
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!AudioCtx) return new MediaStream([videoTrack, rawAudioTrack]);
+
+      const ctx = new AudioCtx({ sampleRate: 48000 });
+      audioCtxRef.current = ctx;
+      if (ctx.state === 'suspended') {
+        void ctx.resume().catch(() => {});
+      }
+
+      const source = ctx.createMediaStreamSource(new MediaStream([rawAudioTrack]));
+      // Explicit speaker-layout downmix folds 5.1 Center (dialogue) into L & R at -3 dB (0.707)
+      const downmix = ctx.createGain();
+      downmix.channelCount = 2;
+      downmix.channelCountMode = 'explicit';
+      downmix.channelInterpretation = 'speakers';
+      downmix.gain.value = 1.0;
+
+      // Gentle dialogue leveling so quiet actor speech stays clear without loud music clipping
+      const compressor = ctx.createDynamicsCompressor();
+      compressor.threshold.value = -18;
+      compressor.knee.value = 12;
+      compressor.ratio.value = 3;
+      compressor.attack.value = 0.005;
+      compressor.release.value = 0.15;
+
+      const dest = ctx.createMediaStreamDestination();
+      dest.channelCount = 2;
+      dest.channelCountMode = 'explicit';
+
+      source.connect(downmix);
+      downmix.connect(compressor);
+      compressor.connect(dest);
+
+      const mixedAudioTrack = dest.stream.getAudioTracks()[0];
+      if (!mixedAudioTrack) return new MediaStream([videoTrack, rawAudioTrack]);
+
+      const inputChannels = rawAudioTrack.getSettings?.().channelCount;
+      console.log('[PrivateRoom:HostAudio] Dialogue-safe 2.0 stereo downmix active', {
+        inputChannels: inputChannels ?? 'unknown',
+        outputChannels: 2,
+        sampleRate: ctx.sampleRate,
+        trackState: mixedAudioTrack.readyState,
+      });
+
+      return new MediaStream([videoTrack, mixedAudioTrack]);
+    } catch (err) {
+      console.warn('[PrivateRoom:HostAudio] Stereo downmix fallback to raw audio:', err);
+      return new MediaStream([videoTrack, rawAudioTrack]);
+    }
+  };
+
   // Capture the host's local <video> element ONCE per source (repeated captureStream() leaks WebView2 GPU memory!)
   const captureAndPublishHostVideo = async (el: CapturableVideoElement) => {
     const captureFn = el.captureStream || el.mozCaptureStream;
@@ -237,6 +315,9 @@ export function WatchPartyPlayer({
       capturedSourceUrlRef.current === currentSrc &&
       existing.getVideoTracks().some((t) => t.readyState !== 'ended')
     ) {
+      if (audioCtxRef.current?.state === 'suspended') {
+        void audioCtxRef.current.resume().catch(() => {});
+      }
       await onPublishMovieStream(existing);
       return;
     }
@@ -257,7 +338,8 @@ export function WatchPartyPlayer({
         audioPollTimerRef.current = null;
       }
 
-      capturedStreamRef.current = captured;
+      const publishStream = buildDialogueSafeStereoStream(videoTracks[0], audioTracks[0]);
+      capturedStreamRef.current = publishStream;
       capturedSourceUrlRef.current = currentSrc;
       setStreamHasAudio(audioTracks.length > 0);
       setIsStreamingLive(true);
@@ -268,19 +350,21 @@ export function WatchPartyPlayer({
         audioReadyState: audioTracks[0]?.readyState || 'none',
         audioEnabled: audioTracks[0]?.enabled ?? false,
         audioMuted: audioTracks[0]?.muted ?? null,
-        streamId: captured.id,
+        streamId: publishStream.id,
       });
 
       // Listen for delayed audio track arrival on Chromium captureStream() WITHOUT creating a second capture sink
       captured.onaddtrack = () => {
         const latestAudio = captured.getAudioTracks();
         if (latestAudio.length > 0) {
+          const upgraded = buildDialogueSafeStereoStream(videoTracks[0], latestAudio[0]);
+          capturedStreamRef.current = upgraded;
           setStreamHasAudio(true);
-          void onPublishMovieStream(captured);
+          void onPublishMovieStream(upgraded);
         }
       };
 
-      await onPublishMovieStream(captured);
+      await onPublishMovieStream(publishStream);
 
       // Fallback poll in case Chromium attaches the captured audio track asynchronously without firing onaddtrack
       if (audioTracks.length === 0) {
@@ -293,8 +377,10 @@ export function WatchPartyPlayer({
               window.clearInterval(audioPollTimerRef.current);
               audioPollTimerRef.current = null;
             }
+            const upgraded = buildDialogueSafeStereoStream(videoTracks[0], latestAudio[0]);
+            capturedStreamRef.current = upgraded;
             setStreamHasAudio(true);
-            void onPublishMovieStream(captured);
+            void onPublishMovieStream(upgraded);
           } else if (attempts >= 16) {
             if (audioPollTimerRef.current) {
               window.clearInterval(audioPollTimerRef.current);
