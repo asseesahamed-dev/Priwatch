@@ -1,8 +1,13 @@
 use serde::{Deserialize, Serialize};
-use std::fs;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{Manager, RunEvent, State, WindowEvent};
 use tauri_plugin_dialog::DialogExt;
 
@@ -12,9 +17,17 @@ use std::os::windows::process::CommandExt;
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
+static STREAM_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+struct LocalStreamHandle {
+    shutdown: Arc<AtomicBool>,
+    port: u16,
+}
+
 struct TranscodeState {
     child: Mutex<Option<Child>>,
     output_dir: Mutex<Option<PathBuf>>,
+    local_stream: Mutex<Option<LocalStreamHandle>>,
 }
 
 impl Default for TranscodeState {
@@ -22,8 +35,18 @@ impl Default for TranscodeState {
         Self {
             child: Mutex::new(None),
             output_dir: Mutex::new(None),
+            local_stream: Mutex::new(None),
         }
     }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LocalMovieServerInfo {
+    url: String,
+    file_name: String,
+    file_size: u64,
+    mime_type: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -102,7 +125,17 @@ fn find_binary(name: &str, app: &tauri::AppHandle) -> Option<PathBuf> {
     None
 }
 
+fn stop_local_stream(state: &TranscodeState) {
+    if let Ok(mut guard) = state.local_stream.lock() {
+        if let Some(handle) = guard.take() {
+            handle.shutdown.store(true, Ordering::SeqCst);
+            let _ = TcpStream::connect(("127.0.0.1", handle.port));
+        }
+    }
+}
+
 fn cleanup_transcode(state: &TranscodeState) {
+    stop_local_stream(state);
     if let Ok(mut guard) = state.child.lock() {
         if let Some(mut child) = guard.take() {
             let _ = child.kill();
@@ -114,6 +147,282 @@ fn cleanup_transcode(state: &TranscodeState) {
             let _ = fs::remove_dir_all(dir);
         }
     }
+}
+
+fn guess_video_mime(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("mp4") | Some("m4v") => "video/mp4",
+        Some("webm") => "video/webm",
+        Some("mkv") => "video/x-matroska",
+        Some("mov") => "video/quicktime",
+        Some("avi") => "video/x-msvideo",
+        Some("ogv") => "video/ogg",
+        _ => "application/octet-stream",
+    }
+}
+
+fn parse_byte_range(header: &str, total: u64) -> Option<(u64, u64)> {
+    if total == 0 {
+        return None;
+    }
+    let val = header.trim().strip_prefix("bytes=")?;
+    let first = val.split(',').next()?.trim();
+    let (start_str, end_str) = first.split_once('-')?;
+
+    if start_str.is_empty() {
+        let suffix = end_str.trim().parse::<u64>().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        let start = total.saturating_sub(suffix);
+        return Some((start, total - 1));
+    }
+
+    let start = start_str.trim().parse::<u64>().ok()?;
+    if start >= total {
+        return None;
+    }
+    let end = if end_str.trim().is_empty() {
+        total - 1
+    } else {
+        end_str.trim().parse::<u64>().ok()?.min(total - 1)
+    };
+    if end < start {
+        return None;
+    }
+    Some((start, end))
+}
+
+fn handle_movie_http_client(
+    mut stream: TcpStream,
+    file_path: &Path,
+    expected_path: &str,
+    mime_type: &str,
+    total_size: u64,
+    shutdown: &AtomicBool,
+) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+
+    let mut req_buf = Vec::with_capacity(2048);
+    let mut temp = [0u8; 1024];
+    loop {
+        match stream.read(&mut temp) {
+            Ok(0) => return,
+            Ok(n) => {
+                req_buf.extend_from_slice(&temp[..n]);
+                if req_buf.windows(4).any(|w| w == b"\r\n\r\n") || req_buf.len() >= 16384 {
+                    break;
+                }
+            }
+            Err(_) => return,
+        }
+    }
+
+    let req_text = String::from_utf8_lossy(&req_buf);
+    let mut lines = req_text.split("\r\n");
+    let request_line = match lines.next() {
+        Some(l) if !l.is_empty() => l,
+        _ => return,
+    };
+
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let raw_target = parts.next().unwrap_or("");
+    let req_path = raw_target.split('?').next().unwrap_or("");
+
+    let cors_headers = "Access-Control-Allow-Origin: *\r\n\
+Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n\
+Access-Control-Allow-Headers: Range, Content-Type\r\n\
+Access-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges\r\n\
+Cache-Control: no-store\r\n\
+Connection: close\r\n";
+
+    if method == "OPTIONS" {
+        let resp = format!("HTTP/1.1 204 No Content\r\n{cors_headers}\r\n");
+        let _ = stream.write_all(resp.as_bytes());
+        return;
+    }
+
+    if req_path != expected_path {
+        let resp = format!("HTTP/1.1 403 Forbidden\r\n{cors_headers}Content-Length: 0\r\n\r\n");
+        let _ = stream.write_all(resp.as_bytes());
+        return;
+    }
+
+    if method != "GET" && method != "HEAD" {
+        let resp = format!(
+            "HTTP/1.1 405 Method Not Allowed\r\n{cors_headers}Content-Length: 0\r\n\r\n"
+        );
+        let _ = stream.write_all(resp.as_bytes());
+        return;
+    }
+
+    let mut range_header: Option<&str> = None;
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("range") {
+                range_header = Some(v.trim());
+                break;
+            }
+        }
+    }
+
+    let (status_line, start, end) = if let Some(rh) = range_header {
+        match parse_byte_range(rh, total_size) {
+            Some((s, e)) => ("HTTP/1.1 206 Partial Content", s, e),
+            None => {
+                let resp = format!(
+                    "HTTP/1.1 416 Range Not Satisfiable\r\n{cors_headers}Content-Range: bytes */{total_size}\r\nContent-Length: 0\r\n\r\n"
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                return;
+            }
+        }
+    } else if total_size == 0 {
+        ("HTTP/1.1 200 OK", 0, 0)
+    } else {
+        ("HTTP/1.1 200 OK", 0, total_size - 1)
+    };
+
+    let content_length = if total_size == 0 {
+        0
+    } else {
+        end - start + 1
+    };
+
+    let mut headers = format!(
+        "{status_line}\r\n\
+Content-Type: {mime_type}\r\n\
+Accept-Ranges: bytes\r\n\
+Content-Length: {content_length}\r\n"
+    );
+    if status_line.starts_with("HTTP/1.1 206") {
+        headers.push_str(&format!(
+            "Content-Range: bytes {start}-{end}/{total_size}\r\n"
+        ));
+    }
+    headers.push_str(cors_headers);
+    headers.push_str("\r\n");
+
+    if stream.write_all(headers.as_bytes()).is_err() {
+        return;
+    }
+
+    if method == "HEAD" || content_length == 0 {
+        return;
+    }
+
+    let mut file = match File::open(file_path) {
+        Ok(f) => f,
+        Err(_) => return,
+    };
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return;
+    }
+
+    let mut remaining = content_length;
+    let mut chunk = vec![0u8; 65536];
+    while remaining > 0 && !shutdown.load(Ordering::Relaxed) {
+        let to_read = remaining.min(chunk.len() as u64) as usize;
+        match file.read(&mut chunk[..to_read]) {
+            Ok(0) => break,
+            Ok(n) => {
+                if stream.write_all(&chunk[..n]).is_err() {
+                    break;
+                }
+                remaining -= n as u64;
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+#[tauri::command]
+fn start_local_movie_server(
+    state: State<'_, TranscodeState>,
+    file_path: String,
+) -> Result<LocalMovieServerInfo, String> {
+    let path = PathBuf::from(&file_path);
+    if !path.is_file() {
+        return Err("Selected movie file does not exist.".to_string());
+    }
+
+    let metadata =
+        fs::metadata(&path).map_err(|e| format!("Could not read movie file metadata: {e}"))?;
+    let file_size = metadata.len();
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "movie".to_string());
+    let mime_type = guess_video_mime(&path).to_string();
+
+    // Stop any previous local movie stream server cleanly before starting a new one
+    stop_local_stream(&state);
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("Could not start local movie stream server: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("Could not read local server port: {e}"))?
+        .port();
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = STREAM_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let token = format!("{nanos:x}{seq:x}");
+    let expected_path = format!("/movie/{token}");
+    let url = format!("http://127.0.0.1:{port}{expected_path}");
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown_clone = Arc::clone(&shutdown);
+    let path_clone = path.clone();
+    let expected_clone = expected_path.clone();
+    let mime_clone = mime_type.clone();
+
+    thread::spawn(move || {
+        for incoming in listener.incoming() {
+            if shutdown_clone.load(Ordering::SeqCst) {
+                break;
+            }
+            if let Ok(conn) = incoming {
+                let fp = path_clone.clone();
+                let ep = expected_clone.clone();
+                let mt = mime_clone.clone();
+                let sd = Arc::clone(&shutdown_clone);
+                thread::spawn(move || {
+                    handle_movie_http_client(conn, &fp, &ep, &mt, file_size, &sd);
+                });
+            }
+        }
+    });
+
+    if let Ok(mut guard) = state.local_stream.lock() {
+        *guard = Some(LocalStreamHandle { shutdown, port });
+    }
+
+    Ok(LocalMovieServerInfo {
+        url,
+        file_name,
+        file_size,
+        mime_type,
+    })
+}
+
+#[tauri::command]
+fn stop_local_movie_server(state: State<'_, TranscodeState>) -> Result<(), String> {
+    stop_local_stream(&state);
+    Ok(())
 }
 
 #[tauri::command]
@@ -406,6 +715,8 @@ pub fn run() {
         .manage(TranscodeState::default())
         .invoke_handler(tauri::generate_handler![
             pick_movie_file,
+            start_local_movie_server,
+            stop_local_movie_server,
             check_ffmpeg_available,
             probe_movie_file,
             start_movie_transcode,

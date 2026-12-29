@@ -1572,6 +1572,17 @@ export function useWebRTCRoom({ session, onClosed }: UseWebRTCRoomOptions): Room
         entry.movieSenders = [];
       }
     }
+    if (livekitRoomRef.current) {
+      const lp = livekitRoomRef.current.localParticipant;
+      const oldVideoPub = lp.getTrackPublication(Track.Source.ScreenShare);
+      const oldAudioPub = lp.getTrackPublication(Track.Source.ScreenShareAudio);
+      if (oldVideoPub?.track) {
+        void lp.unpublishTrack(oldVideoPub.track, false).catch(() => {});
+      }
+      if (oldAudioPub?.track) {
+        void lp.unpublishTrack(oldAudioPub.track, false).catch(() => {});
+      }
+    }
     if (prevStream) {
       stopStreamTracks(prevStream);
       localMovieStreamRef.current = null;
@@ -1652,35 +1663,50 @@ export function useWebRTCRoom({ session, onClosed }: UseWebRTCRoomOptions): Room
           applyPeerEncodings(entry);
         }
       } else if (session.mediaMode === 'livekit' && livekitRoomRef.current) {
+        const lp = livekitRoomRef.current.localParticipant;
         const profile = QUALITY_PROFILES[effectiveTierRef.current];
         if (videoTrack) {
-          const vPub = await livekitRoomRef.current.localParticipant.publishTrack(videoTrack, {
-            source: Track.Source.ScreenShare,
-            simulcast: false,
-            videoEncoding: {
-              maxBitrate: profile.screenVideo.maxBitrate,
-              maxFramerate: profile.screenVideo.maxFramerate,
-            },
-          });
-          console.log('[PrivateRoom:HostAudio] LiveKit movie video published', {
-            publicationSid: vPub.trackSid,
-            source: vPub.source,
-          });
+          const existingVideoPub = lp.getTrackPublication(Track.Source.ScreenShare);
+          const existingVideoId = existingVideoPub?.track?.mediaStreamTrack?.id;
+          if (existingVideoId !== videoTrack.id) {
+            if (existingVideoPub?.track) {
+              await lp.unpublishTrack(existingVideoPub.track, false).catch(() => {});
+            }
+            const vPub = await lp.publishTrack(videoTrack, {
+              source: Track.Source.ScreenShare,
+              simulcast: false,
+              videoEncoding: {
+                maxBitrate: profile.screenVideo.maxBitrate,
+                maxFramerate: profile.screenVideo.maxFramerate,
+              },
+            });
+            console.log('[PrivateRoom:HostAudio] LiveKit movie video published', {
+              publicationSid: vPub.trackSid,
+              source: vPub.source,
+            });
+          }
         }
         if (audioTrack) {
-          const aPub = await livekitRoomRef.current.localParticipant.publishTrack(audioTrack, {
-            source: Track.Source.ScreenShareAudio,
-            name: 'movie-audio',
-            dtx: false, // Keep quiet movie dialogue & ambient audio uninterrupted
-            audioPreset: { maxBitrate: profile.screenAudio.maxBitrate },
-          });
-          console.log('[PrivateRoom:HostAudio] LiveKit movie audio track published', {
-            published: true,
-            publicationSid: aPub.trackSid,
-            trackId: audioTrack.id,
-            readyState: audioTrack.readyState,
-            enabled: audioTrack.enabled,
-          });
+          const existingAudioPub = lp.getTrackPublication(Track.Source.ScreenShareAudio);
+          const existingAudioId = existingAudioPub?.track?.mediaStreamTrack?.id;
+          if (existingAudioId !== audioTrack.id) {
+            if (existingAudioPub?.track) {
+              await lp.unpublishTrack(existingAudioPub.track, false).catch(() => {});
+            }
+            const aPub = await lp.publishTrack(audioTrack, {
+              source: Track.Source.ScreenShareAudio,
+              name: 'movie-audio',
+              dtx: false, // Keep quiet movie dialogue & ambient audio uninterrupted
+              audioPreset: { maxBitrate: profile.screenAudio.maxBitrate },
+            });
+            console.log('[PrivateRoom:HostAudio] LiveKit movie audio track published', {
+              published: true,
+              publicationSid: aPub.trackSid,
+              trackId: audioTrack.id,
+              readyState: audioTrack.readyState,
+              enabled: audioTrack.enabled,
+            });
+          }
         } else {
           console.warn('[PrivateRoom:HostAudio] No movie audio track found to publish in LiveKit mode');
         }

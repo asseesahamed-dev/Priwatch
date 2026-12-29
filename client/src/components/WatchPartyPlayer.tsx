@@ -18,6 +18,12 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
+import {
+  isTauriDesktop,
+  pickNativeMovieFile,
+  startNativeLocalMovieServer,
+  stopNativeLocalMovieServer,
+} from '../lib/desktopBridge';
 import { formatResolutionLabel } from '../lib/webrtcQuality';
 import type { SyncStatus, WatchPartyState } from '../types';
 
@@ -80,6 +86,8 @@ export function WatchPartyPlayer({
   const [urlInput, setUrlInput] = useState('');
   const [titleInput, setTitleInput] = useState('');
   const [localFileUrl, setLocalFileUrl] = useState<string | null>(null);
+  const [isDesktopLocalStream, setIsDesktopLocalStream] = useState(false);
+  const [largeFileNotice, setLargeFileNotice] = useState<string | null>(null);
   const [showPicker, setShowPicker] = useState(false);
 
   const [currentTime, setCurrentTime] = useState(0);
@@ -106,12 +114,15 @@ export function WatchPartyPlayer({
   const isViewerLiveStream = Boolean(watchParty?.active && watchParty.sourceType === 'local' && !isHost);
   const isUrlMode = Boolean(watchParty?.active && watchParty.sourceType === 'url');
 
-  // Cleanup object URLs & captured streams on unmount
+  // Cleanup object URLs, desktop stream server & captured streams on unmount
   useEffect(() => {
     return () => {
       if (localObjectUrlRef.current) {
         URL.revokeObjectURL(localObjectUrlRef.current);
         localObjectUrlRef.current = null;
+      }
+      if (isTauriDesktop()) {
+        void stopNativeLocalMovieServer().catch(() => {});
       }
       capturedStreamRef.current = null;
     };
@@ -121,12 +132,17 @@ export function WatchPartyPlayer({
   useEffect(() => {
     if (!watchParty?.active || watchParty.sourceType !== 'local') {
       setLocalFileUrl(null);
+      setIsDesktopLocalStream(false);
+      setLargeFileNotice(null);
       setIsStreamingLive(false);
       setStreamHasAudio(false);
       capturedStreamRef.current = null;
       if (localObjectUrlRef.current) {
         URL.revokeObjectURL(localObjectUrlRef.current);
         localObjectUrlRef.current = null;
+      }
+      if (isTauriDesktop()) {
+        void stopNativeLocalMovieServer().catch(() => {});
       }
     }
     setVideoError(null);
@@ -509,18 +525,66 @@ export function WatchPartyPlayer({
     setShowPicker(false);
   };
 
+  const handleHostPickDesktopFile = async () => {
+    if (!isHost) return;
+    try {
+      const filePath = await pickNativeMovieFile();
+      if (!filePath) return;
+
+      onStopMovieStream();
+      if (localObjectUrlRef.current) {
+        URL.revokeObjectURL(localObjectUrlRef.current);
+        localObjectUrlRef.current = null;
+      }
+
+      const info = await startNativeLocalMovieServer(filePath);
+      setLocalFileUrl(info.url);
+      setIsDesktopLocalStream(true);
+      setLargeFileNotice(
+        info.fileSize > 2.5 * 1024 * 1024 * 1024
+          ? `Direct disk streaming active (${(info.fileSize / (1024 * 1024 * 1024)).toFixed(1)} GB) — low-memory mode enabled.`
+          : null
+      );
+      setVideoError(null);
+      setIsStreamingLive(false);
+      setStreamHasAudio(false);
+
+      onSetSource({
+        sourceType: 'local',
+        title: info.fileName,
+        fileSize: info.fileSize,
+      });
+      setShowPicker(false);
+    } catch (err) {
+      setVideoError(
+        err instanceof Error
+          ? err.message
+          : 'Could not open selected movie file for local streaming.'
+      );
+    }
+  };
+
   const handleHostSelectLocalFile = (e: ChangeEvent<HTMLInputElement>) => {
     if (!isHost) return;
     const file = e.target.files?.[0];
     if (!file) return;
 
     onStopMovieStream();
+    if (isTauriDesktop()) {
+      void stopNativeLocalMovieServer().catch(() => {});
+    }
     if (localObjectUrlRef.current) {
       URL.revokeObjectURL(localObjectUrlRef.current);
     }
     const objUrl = URL.createObjectURL(file);
     localObjectUrlRef.current = objUrl;
     setLocalFileUrl(objUrl);
+    setIsDesktopLocalStream(false);
+    setLargeFileNotice(
+      file.size > 2.5 * 1024 * 1024 * 1024
+        ? `Large file (${(file.size / (1024 * 1024 * 1024)).toFixed(1)} GB): if the browser runs low on memory, use Priwatch Desktop direct streaming or a 1080p MP4 copy.`
+        : null
+    );
     setVideoError(null);
     setIsStreamingLive(false);
     setStreamHasAudio(false);
@@ -652,16 +716,27 @@ export function WatchPartyPlayer({
                 <p className="text-xs text-slate-400 mb-3.5 leading-relaxed">
                   Select a movie on your computer. It plays directly here and streams video + audio live to every participant via WebRTC &mdash; <strong className="text-slate-200">friends never need the file</strong> and nothing is uploaded to cloud storage.
                 </p>
-                <label className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-3 text-sm font-semibold text-white hover:bg-emerald-500 transition cursor-pointer shadow-lg shadow-emerald-950/40">
-                  <FolderOpen className="h-4 w-4" />
-                  <span>Choose Local File</span>
-                  <input
-                    type="file"
-                    accept="video/*"
-                    onChange={handleHostSelectLocalFile}
-                    className="hidden"
-                  />
-                </label>
+                {isTauriDesktop() ? (
+                  <button
+                    type="button"
+                    onClick={() => void handleHostPickDesktopFile()}
+                    className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-3 text-sm font-semibold text-white hover:bg-emerald-500 transition cursor-pointer shadow-lg shadow-emerald-950/40"
+                  >
+                    <FolderOpen className="h-4 w-4" />
+                    <span>Choose Local File (Low-Memory Stream)</span>
+                  </button>
+                ) : (
+                  <label className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-3 text-sm font-semibold text-white hover:bg-emerald-500 transition cursor-pointer shadow-lg shadow-emerald-950/40">
+                    <FolderOpen className="h-4 w-4" />
+                    <span>Choose Local File</span>
+                    <input
+                      type="file"
+                      accept="video/*"
+                      onChange={handleHostSelectLocalFile}
+                      className="hidden"
+                    />
+                  </label>
+                )}
               </div>
 
               {/* Optional Secondary Option: Direct compatible URL */}
@@ -778,6 +853,11 @@ export function WatchPartyPlayer({
               {resolutionLabel}
             </span>
           )}
+          {largeFileNotice && isHostLocalStream && (
+            <span className="hidden lg:inline-flex items-center rounded-md bg-indigo-500/15 px-2 py-0.5 text-[10px] font-medium text-indigo-200">
+              {largeFileNotice}
+            </span>
+          )}
           <span className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10px] font-medium ${badgeColor}`}>
             {isHost && isStreamingLive && <Radio className="h-3 w-3 animate-pulse" />}
             {!isHost && (isBuffering || (isViewerLiveStream && !hasRemoteMovieTracks)) && (
@@ -814,6 +894,9 @@ export function WatchPartyPlayer({
               type="button"
               onClick={() => {
                 onStopMovieStream();
+                if (isTauriDesktop()) {
+                  void stopNativeLocalMovieServer().catch(() => {});
+                }
                 onStop();
               }}
               className="inline-flex items-center gap-1 rounded-lg bg-rose-600/90 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-rose-500 cursor-pointer"
@@ -839,10 +922,11 @@ export function WatchPartyPlayer({
               ? watchParty.url
               : undefined
           }
+          crossOrigin={isHostLocalStream && isDesktopLocalStream ? 'anonymous' : undefined}
           autoPlay={isViewerLiveStream}
           muted={isViewerLiveStream ? true : speakerMuted || localMuted}
           playsInline
-          preload="auto"
+          preload={isHostLocalStream ? 'metadata' : 'auto'}
           onLoadedMetadata={(e) => {
             const el = e.currentTarget;
             updateResolution();

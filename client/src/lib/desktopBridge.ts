@@ -24,6 +24,13 @@ export interface TranscodeStarted {
   pid: number;
 }
 
+export interface LocalMovieServerInfo {
+  url: string;
+  fileName: string;
+  fileSize: number;
+  mimeType: string;
+}
+
 export function isTauriDesktop(): boolean {
   return typeof window !== 'undefined' && Boolean(window.__TAURI_INTERNALS__?.invoke);
 }
@@ -37,6 +44,16 @@ function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
 
 export async function pickNativeMovieFile(): Promise<string | null> {
   return invoke<string | null>('pick_movie_file');
+}
+
+export async function startNativeLocalMovieServer(
+  filePath: string
+): Promise<LocalMovieServerInfo> {
+  return invoke<LocalMovieServerInfo>('start_local_movie_server', { filePath });
+}
+
+export async function stopNativeLocalMovieServer(): Promise<void> {
+  return invoke<void>('stop_local_movie_server');
 }
 
 export async function checkNativeFfmpeg(): Promise<FfmpegStatus> {
