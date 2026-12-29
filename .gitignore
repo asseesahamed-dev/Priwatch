@@ -9,3 +9,5 @@ target/
 Thumbs.db
 *.keystore
 *.jks
+apps/mobile/android/
+apps/mobile/.expo/
