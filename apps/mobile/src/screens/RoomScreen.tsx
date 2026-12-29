@@ -143,7 +143,7 @@ export function RoomScreen({ session, onClosed }: RoomScreenProps) {
       let hasShare = false;
       let hasShareAudio = false;
       rp.trackPublications.forEach((pub: TrackPublication) => {
-        if (!pub.track) return;
+        if (!pub.track || pub.track.mediaStreamTrack?.readyState === 'ended') return;
         if (pub.source === Track.Source.ScreenShare) {
           foundMovie = pub.track;
           hasShare = true;
@@ -230,10 +230,14 @@ export function RoomScreen({ session, onClosed }: RoomScreenProps) {
       });
       socket.on('watch-party:updated', (payload: { watchParty: WatchPartyState }) => {
         setWatchParty(payload.watchParty);
+        if (lkRoomRef.current) {
+          syncLivekitTracks(lkRoomRef.current);
+        }
       });
       socket.on('watch-party:stopped', () => {
         setWatchParty(null);
         setLocalMovieUri(null);
+        setRemoteMovieTrack(null);
         mobileCacheRef.current.clear();
       });
       socket.on('buffer:manifest', (payload: { manifest?: { maxQuality?: MobileConcreteQuality } }) => {

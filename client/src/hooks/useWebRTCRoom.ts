@@ -931,7 +931,7 @@ export function useWebRTCRoom({ session, onClosed }: UseWebRTCRoomOptions): Room
         const movStream = new MediaStream();
         rp.trackPublications.forEach((pub) => {
           const track = pub.track;
-          if (!track) return;
+          if (!track || track.mediaStreamTrack?.readyState === 'ended') return;
           if (pub.source === Track.Source.ScreenShare || pub.source === Track.Source.ScreenShareAudio) {
             // Keep both movie video & audio receivers on a matched 150ms buffer to absorb Wi-Fi jitter cleanly while locking A/V sync
             const rcv = track.receiver as (RTCRtpReceiver & { jitterBufferTarget?: number | null }) | undefined;
@@ -1326,12 +1326,21 @@ export function useWebRTCRoom({ session, onClosed }: UseWebRTCRoomOptions): Room
 
       socket.on('watch-party:stopped', () => {
         setWatchParty(null);
+        // Clear P2P movie tracks
         for (const [peerId, entry] of peersRef.current.entries()) {
           for (const t of entry.movieStream.getTracks()) {
             entry.movieStream.removeTrack(t);
           }
           publishRemoteMedia(peerId, entry);
         }
+        // Clear LiveKit SFU remote movieStream so a 2nd movie never attaches dead 1st-movie tracks!
+        setRemoteStreams((prev) => {
+          const next: Record<string, RemoteMediaStreams> = {};
+          for (const [id, entry] of Object.entries(prev)) {
+            next[id] = { ...entry, movieStream: null };
+          }
+          return next;
+        });
       });
 
       // --- WebRTC signaling handlers ---
@@ -1748,8 +1757,10 @@ export function useWebRTCRoom({ session, onClosed }: UseWebRTCRoomOptions): Room
         if (!videoTrack.enabled) videoTrack.enabled = true;
         setTrackContentHint(videoTrack, 'motion');
         const existingVideoPub = lp.getTrackPublication(Track.Source.ScreenShare);
-        const existingVideoId = existingVideoPub?.track?.mediaStreamTrack?.id;
-        if (existingVideoId !== videoTrack.id) {
+        const existingVideoTrack = existingVideoPub?.track?.mediaStreamTrack;
+        const existingVideoId = existingVideoTrack?.id;
+        const isExistingLive = existingVideoTrack?.readyState === 'live';
+        if (existingVideoId !== videoTrack.id || !isExistingLive) {
           if (existingVideoPub?.track) {
             await lp.unpublishTrack(existingVideoPub.track, false).catch(() => {});
           }
@@ -1796,8 +1807,10 @@ export function useWebRTCRoom({ session, onClosed }: UseWebRTCRoomOptions): Room
         if (!audioTrack.enabled) audioTrack.enabled = true;
         setTrackContentHint(audioTrack, 'music');
         const existingAudioPub = lp.getTrackPublication(Track.Source.ScreenShareAudio);
-        const existingAudioId = existingAudioPub?.track?.mediaStreamTrack?.id;
-        if (existingAudioId !== audioTrack.id) {
+        const existingAudioTrack = existingAudioPub?.track?.mediaStreamTrack;
+        const existingAudioId = existingAudioTrack?.id;
+        const isExistingAudioLive = existingAudioTrack?.readyState === 'live';
+        if (existingAudioId !== audioTrack.id || !isExistingAudioLive) {
           if (existingAudioPub?.track) {
             await lp.unpublishTrack(existingAudioPub.track, false).catch(() => {});
           }

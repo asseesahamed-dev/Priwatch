@@ -135,6 +135,7 @@ export function WatchPartyPlayer({
   const mediaElementSourceRef = useRef<MediaElementAudioSourceNode | null>(null);
   const mediaElementNodeRef = useRef<HTMLVideoElement | null>(null);
   const hostGainNodeRef = useRef<GainNode | null>(null);
+  const compressorNodeRef = useRef<DynamicsCompressorNode | null>(null);
   const streamDestRef = useRef<MediaStreamAudioDestinationNode | null>(null);
   const audioPollTimerRef = useRef<number | null>(null);
   const attachedMovieVideoSigRef = useRef<string>('');
@@ -309,17 +310,52 @@ export function WatchPartyPlayer({
         (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
       if (!AudioCtx) return null;
 
+      // Reuse existing AudioContext ONLY if it is bound to the exact same mounted <video> element AND its output track is still live!
+      const existingMixed = streamDestRef.current?.stream.getAudioTracks()[0];
       if (
         audioCtxRef.current &&
         mediaElementNodeRef.current === el &&
-        streamDestRef.current
+        streamDestRef.current &&
+        audioCtxRef.current.state !== 'closed' &&
+        existingMixed &&
+        existingMixed.readyState === 'live'
       ) {
         if (audioCtxRef.current.state === 'suspended') {
           void audioCtxRef.current.resume().catch(() => {});
         }
         el.muted = false;
         el.volume = 1;
-        return streamDestRef.current.stream.getAudioTracks()[0] || null;
+        return existingMixed;
+      }
+
+      // Close any stale AudioContext bound to an unmounted <video> element
+      if (audioCtxRef.current && mediaElementNodeRef.current !== el) {
+        void audioCtxRef.current.close().catch(() => {});
+        audioCtxRef.current = null;
+        mediaElementSourceRef.current = null;
+        mediaElementNodeRef.current = null;
+        hostGainNodeRef.current = null;
+        streamDestRef.current = null;
+      }
+
+      // If switching to a 2nd movie on the same mounted <video>, re-create MediaStreamDestination cleanly
+      if (
+        audioCtxRef.current &&
+        mediaElementNodeRef.current === el &&
+        mediaElementSourceRef.current &&
+        audioCtxRef.current.state !== 'closed'
+      ) {
+        const ctx = audioCtxRef.current;
+        const nextDest = ctx.createMediaStreamDestination();
+        nextDest.channelCount = 2;
+        nextDest.channelCountMode = 'explicit';
+        // Connect through dialogue-preserving downmix+compressor node when available
+        (compressorNodeRef.current || mediaElementSourceRef.current).connect(nextDest);
+        streamDestRef.current = nextDest;
+        el.muted = false;
+        el.volume = 1;
+        if (ctx.state === 'suspended') void ctx.resume().catch(() => {});
+        return nextDest.stream.getAudioTracks()[0] || null;
       }
 
       // Fresh AudioContext bound to this <video> element
@@ -363,6 +399,7 @@ export function WatchPartyPlayer({
       mediaElementSourceRef.current = source;
       mediaElementNodeRef.current = el;
       hostGainNodeRef.current = hostGain;
+      compressorNodeRef.current = compressor;
       streamDestRef.current = dest;
 
       const mixedTrack = dest.stream.getAudioTracks()[0] || null;
@@ -778,6 +815,11 @@ export function WatchPartyPlayer({
       onHostDesktopMovieSelected?.(filePath, info.fileName);
       setLocalFileUrl(info.url);
       setIsDesktopLocalStream(true);
+      setHasFirstFrame(false);
+      capturedStreamRef.current = null;
+      capturedSourceUrlRef.current = '';
+      attachedMovieVideoSigRef.current = '';
+      attachedMovieAudioSigRef.current = '';
       const gb = (info.fileSize / (1024 * 1024 * 1024)).toFixed(1);
       setLargeFileNotice(
         info.mode === 'transcode'
@@ -824,6 +866,11 @@ export function WatchPartyPlayer({
     localObjectUrlRef.current = objUrl;
     setLocalFileUrl(objUrl);
     setIsDesktopLocalStream(false);
+    setHasFirstFrame(false);
+    capturedStreamRef.current = null;
+    capturedSourceUrlRef.current = '';
+    attachedMovieVideoSigRef.current = '';
+    attachedMovieAudioSigRef.current = '';
     setLargeFileNotice(
       file.size > 2.5 * 1024 * 1024 * 1024
         ? `Large file (${(file.size / (1024 * 1024 * 1024)).toFixed(1)} GB): if the browser runs low on memory, use Priwatch Desktop direct streaming or a 1080p MP4 copy.`
