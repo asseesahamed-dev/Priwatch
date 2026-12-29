@@ -33,6 +33,14 @@
     },
     "plugins": [
       [
+        "expo-build-properties",
+        {
+          "android": {
+            "kotlinVersion": "1.9.25"
+          }
+        }
+      ],
+      [
         "@livekit/react-native-expo-plugin",
         {
           "android": {
