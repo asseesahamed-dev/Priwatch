@@ -220,7 +220,21 @@ export function useWebRTCRoom({ session, onClosed }: UseWebRTCRoomOptions): Room
       const videoPub = lkRoom.localParticipant.getTrackPublication(Track.Source.ScreenShare);
       const videoSender = videoPub?.track?.sender;
       if (videoSender) {
-        void applySenderEncoding(videoSender, profile.screenVideo);
+        const targetH = profile.capture.height;
+        const srcH = videoSender.track?.getSettings?.().height || 0;
+        const downscale = srcH > targetH ? Math.max(1, Number((srcH / targetH).toFixed(2))) : 1;
+        void applySenderEncoding(videoSender, profile.screenVideo).then(() => {
+          try {
+            const params = videoSender.getParameters();
+            if (params.encodings && params.encodings[0]) {
+              params.encodings[0].scaleResolutionDownBy = downscale;
+              params.degradationPreference = 'balanced';
+              void videoSender.setParameters(params).catch(() => {});
+            }
+          } catch {
+            // noop
+          }
+        });
       }
       const audioPub = lkRoom.localParticipant.getTrackPublication(Track.Source.ScreenShareAudio);
       const audioSender = audioPub?.track?.sender;
@@ -916,11 +930,11 @@ export function useWebRTCRoom({ session, onClosed }: UseWebRTCRoomOptions): Room
           const track = pub.track;
           if (!track) return;
           if (pub.source === Track.Source.ScreenShare || pub.source === Track.Source.ScreenShareAudio) {
-            // Keep both movie video & audio receivers on a tight matched buffer to avoid progressive A/V delay
+            // Keep both movie video & audio receivers on a matched 150ms buffer to absorb Wi-Fi jitter cleanly while locking A/V sync
             const rcv = track.receiver as (RTCRtpReceiver & { jitterBufferTarget?: number | null }) | undefined;
             if (rcv && 'jitterBufferTarget' in rcv) {
               try {
-                rcv.jitterBufferTarget = 80;
+                rcv.jitterBufferTarget = 150;
               } catch {
                 // Browser may ignore optional jitterBufferTarget
               }
@@ -1056,6 +1070,12 @@ export function useWebRTCRoom({ session, onClosed }: UseWebRTCRoomOptions): Room
         if (videoTrack) {
           await lkRoom.localParticipant.publishTrack(videoTrack, {
             source: Track.Source.Camera,
+            simulcast: false,
+            // Keep webcam light so CPU & upload bandwidth stay dedicated to smooth movie streaming
+            videoEncoding: {
+              maxBitrate: 300_000,
+              maxFramerate: 15,
+            },
           });
         }
       }
@@ -1729,22 +1749,41 @@ export function useWebRTCRoom({ session, onClosed }: UseWebRTCRoomOptions): Room
           if (existingVideoPub?.track) {
             await lp.unpublishTrack(existingVideoPub.track, false).catch(() => {});
           }
+          const targetH = profile.capture.height;
+          const srcH = videoTrack.getSettings?.().height || 0;
+          const downscale = srcH > targetH ? Math.max(1, Number((srcH / targetH).toFixed(2))) : 1;
+
           const vPub = await lp.publishTrack(videoTrack, {
             source: Track.Source.ScreenShare,
             name: 'movie-video',
             simulcast: false,
-            // VP8 decodes universally on Android (@livekit/react-native-webrtc) + Windows PCs without black screen!
+            // VP8 decodes universally on Android + Windows; 'balanced' + smart downscale stops CPU lag on 1080p/4K rips!
             videoCodec: 'vp8',
-            degradationPreference: 'maintain-resolution',
+            degradationPreference: 'balanced',
             videoEncoding: {
               maxBitrate: profile.screenVideo.maxBitrate,
               maxFramerate: 24,
             },
           });
-          console.log('[PrivateRoom:HostAudio] LiveKit movie video published (VP8 cross-platform)', {
+          if (downscale > 1 && vPub.track?.sender) {
+            try {
+              const params = vPub.track.sender.getParameters();
+              if (params.encodings && params.encodings[0]) {
+                params.encodings[0].scaleResolutionDownBy = downscale;
+                params.degradationPreference = 'balanced';
+                await vPub.track.sender.setParameters(params);
+              }
+            } catch {
+              // Ignore if browser ignores optional scaleResolutionDownBy
+            }
+          }
+          console.log('[PrivateRoom:HostAudio] LiveKit movie video published (VP8 smooth)', {
             publicationSid: vPub.trackSid,
             source: vPub.source,
             maxBitrate: profile.screenVideo.maxBitrate,
+            srcHeight: srcH || 'unknown',
+            targetHeight: targetH,
+            scaleResolutionDownBy: downscale,
           });
         }
       }

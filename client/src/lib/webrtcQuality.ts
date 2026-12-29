@@ -37,7 +37,7 @@ export const QUALITY_PROFILES: Record<ConcreteQualityTier, ScreenQualityProfile>
     description: 'Target ~1 Mbps · lowest internet data usage',
     capture: { width: 854, height: 480, frameRate: 24 },
     screenVideo: {
-      maxBitrate: 1_200_000, // ~1.2 Mbps target
+      maxBitrate: 1_000_000, // ~1.0 Mbps target — ultra smooth low-data mode
       maxFramerate: 24,
       degradationPreference: 'balanced',
       priority: 'medium',
@@ -69,9 +69,9 @@ export const QUALITY_PROFILES: Record<ConcreteQualityTier, ScreenQualityProfile>
     description: 'Target ~2 Mbps · best balance of movie clarity & data',
     capture: { width: 1280, height: 720, frameRate: 30 },
     screenVideo: {
-      maxBitrate: 3_200_000, // ~3.2 Mbps target for crisp 720p movie motion
-      maxFramerate: 30,
-      degradationPreference: 'maintain-resolution',
+      maxBitrate: 2_200_000, // ~2.2 Mbps sweet spot for smooth, crisp 720p 24fps VP8 movies
+      maxFramerate: 24,
+      degradationPreference: 'balanced',
       priority: 'medium',
     },
     screenAudio: {
@@ -101,9 +101,9 @@ export const QUALITY_PROFILES: Record<ConcreteQualityTier, ScreenQualityProfile>
     description: 'Target ~4 Mbps · crisp HD movie sharing',
     capture: { width: 1920, height: 1080, frameRate: 30 },
     screenVideo: {
-      maxBitrate: 5_500_000, // ~5.5 Mbps target for sharp 1080p HD movies
-      maxFramerate: 30,
-      degradationPreference: 'maintain-resolution',
+      maxBitrate: 3_800_000, // ~3.8 Mbps sharp 1080p 24fps without overloading software VP8 CPU
+      maxFramerate: 24,
+      degradationPreference: 'balanced',
       priority: 'medium',
     },
     screenAudio: {

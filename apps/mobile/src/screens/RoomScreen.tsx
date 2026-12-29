@@ -306,7 +306,17 @@ export function RoomScreen({ session, onClosed }: RoomScreenProps) {
             );
           }
           try {
-            await lkRoom.localParticipant.setCameraEnabled(true);
+            await lkRoom.localParticipant.setCameraEnabled(
+              true,
+              { resolution: { width: 640, height: 360, frameRate: 15 } },
+              {
+                simulcast: false,
+                videoEncoding: {
+                  maxBitrate: 250_000,
+                  maxFramerate: 15,
+                },
+              }
+            );
           } catch (camErr) {
             setCamEnabled(false);
             setMediaNotice(
