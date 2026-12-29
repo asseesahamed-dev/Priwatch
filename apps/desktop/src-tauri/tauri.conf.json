@@ -4,10 +4,10 @@
   "version": "1.0.0",
   "identifier": "app.priwatch.desktop",
   "build": {
-    "beforeDevCommand": "npm --prefix ../../client run dev",
+    "beforeDevCommand": "npm --prefix ../../../client run dev",
     "devUrl": "http://localhost:5173",
-    "beforeBuildCommand": "npm --prefix ../.. run build:shared && npm --prefix ../../client run build",
-    "frontendDist": "../../client/dist"
+    "beforeBuildCommand": "",
+    "frontendDist": "../../../client/dist"
   },
   "app": {
     "windows": [
