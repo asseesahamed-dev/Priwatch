@@ -54,6 +54,7 @@ interface WatchPartyPlayerProps {
   }) => void;
   onPublishMovieStream: (stream: MediaStream) => Promise<void>;
   onStopMovieStream: () => void;
+  onUnlockRemoteAudio?: () => void;
   onStop: () => void;
   onReportSyncStatus: (status: SyncStatus, driftMs: number) => void;
   onSwitchToScreenShare?: () => void;
@@ -69,6 +70,7 @@ export function WatchPartyPlayer({
   onControl,
   onPublishMovieStream,
   onStopMovieStream,
+  onUnlockRemoteAudio,
   onStop,
   onReportSyncStatus,
   onSwitchToScreenShare,
@@ -252,6 +254,22 @@ export function WatchPartyPlayer({
         };
 
         await onPublishMovieStream(captured);
+
+        // Fallback poll in case Chromium attaches the captured audio track asynchronously without firing onaddtrack
+        if (audioTracks.length === 0) {
+          let attempts = 0;
+          const poll = window.setInterval(() => {
+            attempts += 1;
+            const latestAudio = captured.getAudioTracks();
+            if (latestAudio.length > 0) {
+              window.clearInterval(poll);
+              setStreamHasAudio(true);
+              void onPublishMovieStream(captured);
+            } else if (attempts >= 16) {
+              window.clearInterval(poll);
+            }
+          }, 500);
+        }
       }
     } catch (err) {
       console.warn('[movie-stream] captureStream failed:', err);
@@ -1059,6 +1077,7 @@ export function WatchPartyPlayer({
           <button
             type="button"
             onClick={() => {
+              onUnlockRemoteAudio?.();
               const audioEl = remoteAudioRef.current;
               if (!audioEl) return;
               audioEl.muted = false;
@@ -1088,6 +1107,7 @@ export function WatchPartyPlayer({
           <button
             type="button"
             onClick={() => {
+              onUnlockRemoteAudio?.();
               const el = videoRef.current;
               if (!el) return;
               el.muted = speakerMuted || localMuted;

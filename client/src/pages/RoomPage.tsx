@@ -447,6 +447,7 @@ export function RoomPage() {
                     onControl={room.controlWatchParty}
                     onPublishMovieStream={room.publishMovieStream}
                     onStopMovieStream={room.stopMovieStream}
+                    onUnlockRemoteAudio={room.unlockRemoteAudio}
                     onStop={() => {
                       room.stopWatchParty();
                       setWatchPartyViewOpen(false);

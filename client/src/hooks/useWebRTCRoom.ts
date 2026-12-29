@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { io, type Socket } from 'socket.io-client';
 import {
+  ConnectionState,
   Room as LiveKitRoom,
   RoomEvent,
   Track,
@@ -102,6 +103,7 @@ export interface RoomController {
   stopWatchParty: () => void;
   publishMovieStream: (stream: MediaStream) => Promise<void>;
   stopMovieStream: () => void;
+  unlockRemoteAudio: () => void;
   reportSyncStatus: (status: SyncStatus, driftMs: number) => void;
   startScreenShare: () => Promise<void>;
   stopScreenShare: () => void;
@@ -225,12 +227,14 @@ export function useWebRTCRoom({ session, onClosed }: UseWebRTCRoomOptions): Room
     return () => document.removeEventListener('visibilitychange', onVisibility);
   }, [applyAllPeerEncodings]);
 
-  // Real WebRTC getStats() monitor: measures RTT, packet loss, bitrate, data consumed, and drives Auto adaptive quality
+  // Real WebRTC getStats() monitor (works in BOTH P2P WebRTC and LiveKit SFU modes)
   useEffect(() => {
     if (!session) return;
     const interval = window.setInterval(() => {
       void (async () => {
-        if (peersRef.current.size === 0) return;
+        const lkRoom = livekitRoomRef.current;
+        const hasPeers = peersRef.current.size > 0;
+        if (!hasPeers && (!lkRoom || lkRoom.state !== ConnectionState.Connected)) return;
 
         let totalSent = 0;
         let totalRecv = 0;
@@ -238,33 +242,69 @@ export function useWebRTCRoom({ session, onClosed }: UseWebRTCRoomOptions): Room
         let packetsLost = 0;
         let packetsTotal = 0;
 
+        const accumulateReport = (report: RTCStatsReport) => {
+          report.forEach((stat) => {
+            if (stat.type === 'outbound-rtp' && typeof stat.bytesSent === 'number') {
+              totalSent += stat.bytesSent;
+            }
+            if (stat.type === 'inbound-rtp' && typeof stat.bytesReceived === 'number') {
+              totalRecv += stat.bytesReceived;
+              if (typeof stat.packetsLost === 'number') {
+                packetsLost += Math.max(0, stat.packetsLost);
+              }
+              if (typeof stat.packetsReceived === 'number') {
+                packetsTotal += Math.max(0, stat.packetsReceived);
+              }
+            }
+            if (
+              stat.type === 'candidate-pair' &&
+              stat.state === 'succeeded' &&
+              typeof stat.currentRoundTripTime === 'number'
+            ) {
+              const ms = Math.round(stat.currentRoundTripTime * 1000);
+              if (maxRttMs === null || ms > maxRttMs) maxRttMs = ms;
+            }
+          });
+        };
+
         for (const entry of peersRef.current.values()) {
           try {
-            const report = await entry.pc.getStats();
-            report.forEach((stat) => {
-              if (stat.type === 'outbound-rtp' && typeof stat.bytesSent === 'number') {
-                totalSent += stat.bytesSent;
-              }
-              if (stat.type === 'inbound-rtp' && typeof stat.bytesReceived === 'number') {
-                totalRecv += stat.bytesReceived;
-                if (typeof stat.packetsLost === 'number') {
-                  packetsLost += Math.max(0, stat.packetsLost);
-                }
-                if (typeof stat.packetsReceived === 'number') {
-                  packetsTotal += Math.max(0, stat.packetsReceived);
-                }
-              }
-              if (
-                stat.type === 'candidate-pair' &&
-                stat.state === 'succeeded' &&
-                typeof stat.currentRoundTripTime === 'number'
-              ) {
-                const ms = Math.round(stat.currentRoundTripTime * 1000);
-                if (maxRttMs === null || ms > maxRttMs) maxRttMs = ms;
-              }
-            });
+            accumulateReport(await entry.pc.getStats());
           } catch {
             // Peer connection may be closing
+          }
+        }
+
+        // Read real stats from LiveKit SFU publisher/subscriber peer connections
+        if (lkRoom && lkRoom.state === ConnectionState.Connected) {
+          const seenReports = new Set<string>();
+          const collectTrackStats = async (track: { getRTCStatsReport?: () => Promise<RTCStatsReport | undefined> } | undefined) => {
+            if (!track || typeof track.getRTCStatsReport !== 'function') return;
+            try {
+              const rep = await track.getRTCStatsReport();
+              if (!rep) return;
+              // Deduplicate reports per track ID so bytes aren't double-counted
+              let firstId = '';
+              rep.forEach((s) => {
+                if (!firstId && (s.type === 'outbound-rtp' || s.type === 'inbound-rtp')) {
+                  firstId = s.id;
+                }
+              });
+              if (firstId && seenReports.has(firstId)) return;
+              if (firstId) seenReports.add(firstId);
+              accumulateReport(rep);
+            } catch {
+              // noop
+            }
+          };
+
+          for (const pub of lkRoom.localParticipant.trackPublications.values()) {
+            await collectTrackStats(pub.track);
+          }
+          for (const rp of lkRoom.remoteParticipants.values()) {
+            for (const pub of rp.trackPublications.values()) {
+              await collectTrackStats(pub.track);
+            }
           }
         }
 
@@ -847,8 +887,9 @@ export function useWebRTCRoom({ session, onClosed }: UseWebRTCRoomOptions): Room
       if (!session.livekitUrl || !session.livekitToken) return;
 
       const lkRoom = new LiveKitRoom({
-        adaptiveStream: true,
-        dynacast: true,
+        // Keep adaptiveStream/dynacast off so single-layer movie video never pauses or freezes for viewers
+        adaptiveStream: false,
+        dynacast: false,
       });
       livekitRoomRef.current = lkRoom;
 
@@ -887,6 +928,17 @@ export function useWebRTCRoom({ session, onClosed }: UseWebRTCRoomOptions): Room
       };
 
       lkRoom.on(
+        RoomEvent.TrackPublished,
+        (pub: RemoteTrackPublication, rp: LiveKitRemoteParticipant) => {
+          try {
+            if (!pub.isSubscribed) pub.setSubscribed(true);
+          } catch {
+            // noop
+          }
+          syncRemoteParticipant(rp);
+        }
+      );
+      lkRoom.on(
         RoomEvent.TrackSubscribed,
         (_track: RemoteTrack, _pub: RemoteTrackPublication, rp: LiveKitRemoteParticipant) => {
           syncRemoteParticipant(rp);
@@ -898,6 +950,21 @@ export function useWebRTCRoom({ session, onClosed }: UseWebRTCRoomOptions): Room
           syncRemoteParticipant(rp);
         }
       );
+      lkRoom.on(RoomEvent.TrackUnmuted, (_pub, rp) => {
+        if (rp instanceof Object && 'trackPublications' in rp) {
+          syncRemoteParticipant(rp as LiveKitRemoteParticipant);
+        }
+      });
+      lkRoom.on(RoomEvent.ParticipantConnected, (rp: LiveKitRemoteParticipant) => {
+        rp.trackPublications.forEach((pub) => {
+          try {
+            if (!pub.isSubscribed) pub.setSubscribed(true);
+          } catch {
+            // noop
+          }
+        });
+        syncRemoteParticipant(rp);
+      });
       lkRoom.on(RoomEvent.ParticipantDisconnected, (rp: LiveKitRemoteParticipant) => {
         setRemoteStreams((prev) => {
           const copy = { ...prev };
@@ -905,8 +972,29 @@ export function useWebRTCRoom({ session, onClosed }: UseWebRTCRoomOptions): Room
           return copy;
         });
       });
+      lkRoom.on(RoomEvent.Reconnected, () => {
+        lkRoom.remoteParticipants.forEach((rp) => {
+          rp.trackPublications.forEach((pub) => {
+            try {
+              if (!pub.isSubscribed) pub.setSubscribed(true);
+            } catch {
+              // noop
+            }
+          });
+          syncRemoteParticipant(rp);
+        });
+        // Re-publish movie stream cleanly if host had a movie active before reconnect
+        if (localMovieStreamRef.current) {
+          void publishMovieToLiveKit(lkRoom, localMovieStreamRef.current);
+        }
+      });
 
-      await lkRoom.connect(session.livekitUrl, session.livekitToken);
+      await lkRoom.connect(session.livekitUrl, session.livekitToken, {
+        autoSubscribe: true,
+      });
+
+      // Attempt audio unlock right away (ignored quietly if autoplay requires a tap)
+      void lkRoom.startAudio().catch(() => {});
 
       if (stream) {
         const audioTrack = stream.getAudioTracks()[0];
@@ -923,7 +1011,21 @@ export function useWebRTCRoom({ session, onClosed }: UseWebRTCRoomOptions): Room
         }
       }
 
-      lkRoom.remoteParticipants.forEach((rp) => syncRemoteParticipant(rp));
+      // If the host already picked a movie while LiveKit was connecting, publish it immediately!
+      if (localMovieStreamRef.current) {
+        await publishMovieToLiveKit(lkRoom, localMovieStreamRef.current);
+      }
+
+      lkRoom.remoteParticipants.forEach((rp) => {
+        rp.trackPublications.forEach((pub) => {
+          try {
+            if (!pub.isSubscribed) pub.setSubscribed(true);
+          } catch {
+            // noop
+          }
+        });
+        syncRemoteParticipant(rp);
+      });
       void socket;
     };
 
@@ -1558,6 +1660,82 @@ export function useWebRTCRoom({ session, onClosed }: UseWebRTCRoomOptions): Room
     []
   );
 
+  const publishMovieToLiveKit = useCallback(
+    async (lkRoom: LiveKitRoom, stream: MediaStream) => {
+      if (lkRoom.state !== ConnectionState.Connected) {
+        console.info('[PrivateRoom:HostAudio] LiveKit not connected yet; queued movie stream for auto-publish');
+        return;
+      }
+      const lp = lkRoom.localParticipant;
+      const profile = QUALITY_PROFILES[effectiveTierRef.current];
+      const videoTrack = stream.getVideoTracks().find((t) => t.readyState !== 'ended');
+      const audioTrack = stream.getAudioTracks().find((t) => t.readyState !== 'ended');
+
+      if (videoTrack) {
+        if (!videoTrack.enabled) videoTrack.enabled = true;
+        setTrackContentHint(videoTrack, 'motion');
+        const existingVideoPub = lp.getTrackPublication(Track.Source.ScreenShare);
+        const existingVideoId = existingVideoPub?.track?.mediaStreamTrack?.id;
+        if (existingVideoId !== videoTrack.id) {
+          if (existingVideoPub?.track) {
+            await lp.unpublishTrack(existingVideoPub.track, false).catch(() => {});
+          }
+          const vPub = await lp.publishTrack(videoTrack, {
+            source: Track.Source.ScreenShare,
+            name: 'movie-video',
+            simulcast: false,
+            // H.264 uses hardware GPU encoding on Windows & Android for smooth 30 FPS playback
+            videoCodec: 'h264',
+            degradationPreference: 'maintain-framerate',
+            videoEncoding: {
+              maxBitrate: profile.screenVideo.maxBitrate,
+              maxFramerate: profile.screenVideo.maxFramerate,
+            },
+          });
+          console.log('[PrivateRoom:HostAudio] LiveKit movie video published (H.264)', {
+            publicationSid: vPub.trackSid,
+            source: vPub.source,
+            maxBitrate: profile.screenVideo.maxBitrate,
+          });
+        }
+      }
+
+      if (audioTrack) {
+        if (!audioTrack.enabled) audioTrack.enabled = true;
+        setTrackContentHint(audioTrack, 'music');
+        const existingAudioPub = lp.getTrackPublication(Track.Source.ScreenShareAudio);
+        const existingAudioId = existingAudioPub?.track?.mediaStreamTrack?.id;
+        if (existingAudioId !== audioTrack.id) {
+          if (existingAudioPub?.track) {
+            await lp.unpublishTrack(existingAudioPub.track, false).catch(() => {});
+          }
+          const aPub = await lp.publishTrack(audioTrack, {
+            source: Track.Source.ScreenShareAudio,
+            name: 'movie-audio',
+            dtx: false, // Keep quiet movie dialogue & ambient audio uninterrupted
+            audioPreset: { maxBitrate: profile.screenAudio.maxBitrate },
+          });
+          console.log('[PrivateRoom:HostAudio] LiveKit movie audio track published', {
+            published: true,
+            publicationSid: aPub.trackSid,
+            trackId: audioTrack.id,
+            readyState: audioTrack.readyState,
+            enabled: audioTrack.enabled,
+          });
+        }
+      } else {
+        console.warn('[PrivateRoom:HostAudio] No movie audio track found to publish in LiveKit mode');
+      }
+    },
+    []
+  );
+
+  const unlockRemoteAudio = useCallback(() => {
+    if (livekitRoomRef.current) {
+      void livekitRoomRef.current.startAudio().catch(() => {});
+    }
+  }, []);
+
   const stopMovieStream = useCallback(() => {
     const prevStream = localMovieStreamRef.current;
     for (const entry of peersRef.current.values()) {
@@ -1662,57 +1840,24 @@ export function useWebRTCRoom({ session, onClosed }: UseWebRTCRoomOptions): Room
           }
           applyPeerEncodings(entry);
         }
-      } else if (session.mediaMode === 'livekit' && livekitRoomRef.current) {
-        const lp = livekitRoomRef.current.localParticipant;
-        const profile = QUALITY_PROFILES[effectiveTierRef.current];
-        if (videoTrack) {
-          const existingVideoPub = lp.getTrackPublication(Track.Source.ScreenShare);
-          const existingVideoId = existingVideoPub?.track?.mediaStreamTrack?.id;
-          if (existingVideoId !== videoTrack.id) {
-            if (existingVideoPub?.track) {
-              await lp.unpublishTrack(existingVideoPub.track, false).catch(() => {});
-            }
-            const vPub = await lp.publishTrack(videoTrack, {
-              source: Track.Source.ScreenShare,
-              simulcast: false,
-              videoEncoding: {
-                maxBitrate: profile.screenVideo.maxBitrate,
-                maxFramerate: profile.screenVideo.maxFramerate,
-              },
-            });
-            console.log('[PrivateRoom:HostAudio] LiveKit movie video published', {
-              publicationSid: vPub.trackSid,
-              source: vPub.source,
-            });
-          }
+      } else if (session.mediaMode === 'livekit') {
+        const lkRoom = livekitRoomRef.current;
+        if (!lkRoom || lkRoom.state !== ConnectionState.Connected) {
+          pushToast('info', 'Connecting to media server — movie stream will start automatically.');
+          return;
         }
-        if (audioTrack) {
-          const existingAudioPub = lp.getTrackPublication(Track.Source.ScreenShareAudio);
-          const existingAudioId = existingAudioPub?.track?.mediaStreamTrack?.id;
-          if (existingAudioId !== audioTrack.id) {
-            if (existingAudioPub?.track) {
-              await lp.unpublishTrack(existingAudioPub.track, false).catch(() => {});
-            }
-            const aPub = await lp.publishTrack(audioTrack, {
-              source: Track.Source.ScreenShareAudio,
-              name: 'movie-audio',
-              dtx: false, // Keep quiet movie dialogue & ambient audio uninterrupted
-              audioPreset: { maxBitrate: profile.screenAudio.maxBitrate },
-            });
-            console.log('[PrivateRoom:HostAudio] LiveKit movie audio track published', {
-              published: true,
-              publicationSid: aPub.trackSid,
-              trackId: audioTrack.id,
-              readyState: audioTrack.readyState,
-              enabled: audioTrack.enabled,
-            });
-          }
-        } else {
-          console.warn('[PrivateRoom:HostAudio] No movie audio track found to publish in LiveKit mode');
+        try {
+          await publishMovieToLiveKit(lkRoom, stream);
+        } catch (err) {
+          console.error('[livekit] Failed to publish movie stream:', err);
+          pushToast(
+            'error',
+            'Could not publish movie stream to participants. Try switching quality or rejoining.'
+          );
         }
       }
     },
-    [applyPeerEncodings, buildLocalStreamMeta, session]
+    [applyPeerEncodings, buildLocalStreamMeta, publishMovieToLiveKit, pushToast, session]
   );
 
   const stopWatchParty = useCallback(() => {
@@ -2049,6 +2194,7 @@ export function useWebRTCRoom({ session, onClosed }: UseWebRTCRoomOptions): Room
     stopWatchParty,
     publishMovieStream,
     stopMovieStream,
+    unlockRemoteAudio,
     reportSyncStatus,
     startScreenShare,
     stopScreenShare,
