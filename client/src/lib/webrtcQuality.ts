@@ -37,9 +37,9 @@ export const QUALITY_PROFILES: Record<ConcreteQualityTier, ScreenQualityProfile>
     description: 'Target ~1 Mbps · lowest internet data usage',
     capture: { width: 854, height: 480, frameRate: 24 },
     screenVideo: {
-      maxBitrate: 1_000_000, // ~1 Mbps target
+      maxBitrate: 1_200_000, // ~1.2 Mbps target
       maxFramerate: 24,
-      degradationPreference: 'maintain-framerate',
+      degradationPreference: 'balanced',
       priority: 'medium',
     },
     screenAudio: {
@@ -69,9 +69,9 @@ export const QUALITY_PROFILES: Record<ConcreteQualityTier, ScreenQualityProfile>
     description: 'Target ~2 Mbps · best balance of movie clarity & data',
     capture: { width: 1280, height: 720, frameRate: 30 },
     screenVideo: {
-      maxBitrate: 2_000_000, // ~2 Mbps target
+      maxBitrate: 3_200_000, // ~3.2 Mbps target for crisp 720p movie motion
       maxFramerate: 30,
-      degradationPreference: 'maintain-framerate',
+      degradationPreference: 'maintain-resolution',
       priority: 'medium',
     },
     screenAudio: {
@@ -101,9 +101,9 @@ export const QUALITY_PROFILES: Record<ConcreteQualityTier, ScreenQualityProfile>
     description: 'Target ~4 Mbps · crisp HD movie sharing',
     capture: { width: 1920, height: 1080, frameRate: 30 },
     screenVideo: {
-      maxBitrate: 4_000_000, // ~4 Mbps target
+      maxBitrate: 5_500_000, // ~5.5 Mbps target for sharp 1080p HD movies
       maxFramerate: 30,
-      degradationPreference: 'balanced',
+      degradationPreference: 'maintain-resolution',
       priority: 'medium',
     },
     screenAudio: {
@@ -293,10 +293,11 @@ export function computeAdaptiveTier(
 ): ConcreteQualityTier {
   const highLoss = packetLossPct !== null && packetLossPct >= 5;
   const medLoss = packetLossPct !== null && packetLossPct >= 2.5;
-  const highRtt = rttMs !== null && rttMs >= 260;
-  const medRtt = rttMs !== null && rttMs >= 160;
+  // Tolerate normal intercontinental LiveKit Cloud latency (120–240ms) without throttling fast connections
+  const highRtt = rttMs !== null && rttMs >= 400;
+  const medRtt = rttMs !== null && rttMs >= 280;
 
-  // Step down promptly to protect smooth movie playback & clear audio
+  // Step down promptly only on genuine packet loss or severe congestion
   if (highLoss || highRtt) {
     return '480p';
   }
@@ -304,11 +305,11 @@ export function computeAdaptiveTier(
     return current === '1080p' ? '720p' : current;
   }
 
-  // Only step back up after several consecutive healthy samples
+  // Step back up smoothly to sharp 1080p after ~10 seconds of clean samples
   if (
-    stableStreak >= 6 &&
-    (packetLossPct === null || packetLossPct < 1) &&
-    (rttMs === null || rttMs < 110)
+    stableStreak >= 4 &&
+    (packetLossPct === null || packetLossPct < 1.5) &&
+    (rttMs === null || rttMs < 240)
   ) {
     if (current === '480p') return '720p';
     if (current === '720p') return '1080p';

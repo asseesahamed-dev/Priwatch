@@ -311,13 +311,18 @@ export function WatchPartyPlayer({
     }
   };
 
-  // Attach incoming WebRTC remote movie VIDEO to <video muted> (never blocked by audio autoplay!)
-  // and attach remote movie AUDIO to a dedicated <audio> element (zero duplicate playback!)
+  // Attach incoming WebRTC remote movie VIDEO + AUDIO into ONE combined MediaStream on <video>
+  // so the browser locks audio/video lip-sync clocks together (zero separate-<audio> delay drift!).
   useEffect(() => {
     if (!isViewerLiveStream) return;
     const videoEl = videoRef.current;
     const audioEl = remoteAudioRef.current;
     if (!videoEl) return;
+
+    // Ensure separate <audio> element stays cleared so movie audio never duplicates or drifts
+    if (audioEl && audioEl.srcObject) {
+      audioEl.srcObject = null;
+    }
 
     const liveVideoTracks = remoteMovieStream
       ? remoteMovieStream.getVideoTracks().filter((t) => t.readyState !== 'ended')
@@ -328,111 +333,92 @@ export function WatchPartyPlayer({
 
     const videoSig = liveVideoTracks.map((t) => t.id).sort().join(',');
     const audioSig = liveAudioTracks.map((t) => t.id).sort().join(',');
+    const combinedSig = `${videoSig}|${audioSig}`;
 
     setStreamHasAudio(liveAudioTracks.length > 0);
 
-    // 1. Attach VIDEO track(s) to muted <video> element (keep working video pipeline untouched)
     if (videoSig) {
-      if (attachedMovieVideoSigRef.current !== videoSig) {
-        attachedMovieVideoSigRef.current = videoSig;
-        videoEl.muted = true; // Audio plays exclusively via dedicated <audio> element below
-        videoEl.srcObject = new MediaStream(liveVideoTracks);
+      if (attachedMovieVideoSigRef.current !== combinedSig) {
+        attachedMovieVideoSigRef.current = combinedSig;
+        attachedMovieAudioSigRef.current = audioSig;
+
+        const wantMuted = speakerMuted || localMuted;
+        const combinedStream = new MediaStream([...liveVideoTracks, ...liveAudioTracks]);
+        videoEl.srcObject = combinedStream;
+        videoEl.volume = localVolume;
+        videoEl.muted = wantMuted;
+
+        console.log('[PrivateRoom:ViewerAV] Attached unified A/V movie stream for tight lip-sync', {
+          videoTracks: liveVideoTracks.length,
+          audioTracks: liveAudioTracks.length,
+          muted: videoEl.muted,
+          volume: videoEl.volume,
+        });
+
         void videoEl
           .play()
           .then(() => {
             setNeedsTapToPlay(false);
+            setNeedsEnableAudio(false);
             setIsBuffering(false);
             if (videoEl.videoWidth > 0) setHasFirstFrame(true);
             reportSync('synced', 0, true);
           })
           .catch(() => {
-            setNeedsTapToPlay(true);
+            // If browser blocked unmuted autoplay, play video muted immediately and show Enable Movie Audio
+            if (!wantMuted && liveAudioTracks.length > 0) {
+              videoEl.muted = true;
+              setNeedsEnableAudio(true);
+              void videoEl
+                .play()
+                .then(() => {
+                  setNeedsTapToPlay(false);
+                  setIsBuffering(false);
+                  if (videoEl.videoWidth > 0) setHasFirstFrame(true);
+                  reportSync('synced', 0, true);
+                })
+                .catch(() => {
+                  setNeedsTapToPlay(true);
+                });
+            } else {
+              setNeedsTapToPlay(true);
+            }
           });
       } else if (videoEl.paused && watchParty?.isPlaying) {
         void videoEl.play().catch(() => {});
       }
     } else if (!hasFirstFrame) {
       attachedMovieVideoSigRef.current = '';
+      attachedMovieAudioSigRef.current = '';
       setIsBuffering(true);
       reportSync('buffering', 0, true);
     }
-
-    // 2. Attach AUDIO track(s) to dedicated <audio> element with muted=false, volume=1 (unless user muted)
-    if (audioEl) {
-      if (audioSig) {
-        if (attachedMovieAudioSigRef.current !== audioSig) {
-          attachedMovieAudioSigRef.current = audioSig;
-          audioEl.srcObject = new MediaStream(liveAudioTracks);
-          audioEl.muted = speakerMuted || localMuted;
-          audioEl.volume = localVolume;
-
-          console.log('[PrivateRoom:ViewerAudio] Attached remote movie audio to <audio> element', {
-            audioTrackCount: liveAudioTracks.length,
-            audioTrackId: liveAudioTracks[0].id,
-            readyState: liveAudioTracks[0].readyState,
-            enabled: liveAudioTracks[0].enabled,
-            elementMuted: audioEl.muted,
-            elementVolume: audioEl.volume,
-          });
-
-          if (!audioEl.muted) {
-            void audioEl
-              .play()
-              .then(() => {
-                setNeedsEnableAudio(false);
-                console.log('[PrivateRoom:ViewerAudio] Remote movie audio playback started cleanly');
-              })
-              .catch((err) => {
-                setNeedsEnableAudio(true);
-                console.warn('[PrivateRoom:ViewerAudio] Autoplay blocked for remote movie audio', {
-                  name: (err as DOMException)?.name,
-                  message: (err as DOMException)?.message,
-                });
-              });
-          }
-        }
-      } else {
-        attachedMovieAudioSigRef.current = '';
-        if (audioEl.srcObject) {
-          audioEl.srcObject = null;
-        }
-        setNeedsEnableAudio(false);
-      }
-    }
   }, [isViewerLiveStream, remoteMovieStream, watchParty?.isPlaying, hasFirstFrame]);
 
-  // Keep dedicated remote <audio> element & host <video> volume/mute synced without resetting srcObject
+  // Keep <video> volume/mute synced without resetting srcObject
   useEffect(() => {
     const videoEl = videoRef.current;
     const audioEl = remoteAudioRef.current;
-
-    if (isViewerLiveStream) {
-      // Strictly keep viewer <video> muted so movie audio NEVER duplicates
-      if (videoEl) videoEl.muted = true;
-      if (audioEl) {
-        audioEl.muted = speakerMuted || localMuted;
-        audioEl.volume = localVolume;
-        if (!audioEl.muted && audioEl.srcObject && audioEl.paused) {
-          void audioEl
-            .play()
-            .then(() => {
-              setNeedsEnableAudio(false);
-              console.log('[PrivateRoom:ViewerAudio] Remote movie audio resumed after unmute');
-            })
-            .catch((err) => {
-              setNeedsEnableAudio(true);
-              console.warn('[PrivateRoom:ViewerAudio] Unable to resume remote movie audio', {
-                name: (err as DOMException)?.name,
-                message: (err as DOMException)?.message,
-              });
-            });
-        }
-      }
-    } else if (videoEl) {
-      videoEl.muted = speakerMuted || localMuted;
-      videoEl.volume = localVolume;
+    if (audioEl && audioEl.srcObject) {
+      audioEl.srcObject = null;
     }
-  }, [speakerMuted, localMuted, localVolume, localFileUrl, isViewerLiveStream]);
+    if (!videoEl) return;
+
+    const wantMuted = speakerMuted || localMuted;
+    videoEl.volume = localVolume;
+    if (isViewerLiveStream && needsEnableAudio && !wantMuted) {
+      // Keep muted until the user clicks "Enable Movie Audio" so video doesn't pause
+      videoEl.muted = true;
+      return;
+    }
+    videoEl.muted = wantMuted;
+    if (!wantMuted && videoEl.srcObject && videoEl.paused && watchParty?.isPlaying) {
+      void videoEl
+        .play()
+        .then(() => setNeedsEnableAudio(false))
+        .catch(() => setNeedsEnableAudio(true));
+    }
+  }, [speakerMuted, localMuted, localVolume, localFileUrl, isViewerLiveStream, needsEnableAudio, watchParty?.isPlaying]);
 
   // Self-healing buffering watchdog for live WebRTC streams:
   // Chromium sometimes skips firing `onPlaying` after a brief live packet hiccup.
@@ -974,7 +960,6 @@ export function WatchPartyPlayer({
           }
           crossOrigin={isHostLocalStream && isDesktopLocalStream ? 'anonymous' : undefined}
           autoPlay={isViewerLiveStream}
-          muted={isViewerLiveStream ? true : speakerMuted || localMuted}
           playsInline
           preload={isHostLocalStream ? 'metadata' : 'auto'}
           onLoadedMetadata={(e) => {
@@ -1110,18 +1095,18 @@ export function WatchPartyPlayer({
             type="button"
             onClick={() => {
               onUnlockRemoteAudio?.();
-              const audioEl = remoteAudioRef.current;
-              if (!audioEl) return;
-              audioEl.muted = false;
-              audioEl.volume = localVolume > 0 ? localVolume : 1;
-              void audioEl
+              const videoEl = videoRef.current;
+              if (!videoEl) return;
+              videoEl.muted = false;
+              videoEl.volume = localVolume > 0 ? localVolume : 1;
+              void videoEl
                 .play()
                 .then(() => {
                   setNeedsEnableAudio(false);
-                  console.log('[PrivateRoom:ViewerAudio] Movie audio enabled by user click');
+                  console.log('[PrivateRoom:ViewerAV] Unified movie audio + video enabled by user click');
                 })
                 .catch((err) => {
-                  console.warn('[PrivateRoom:ViewerAudio] Failed to enable movie audio', {
+                  console.warn('[PrivateRoom:ViewerAV] Failed to enable movie audio', {
                     name: (err as DOMException)?.name,
                     message: (err as DOMException)?.message,
                   });

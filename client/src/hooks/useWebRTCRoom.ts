@@ -213,6 +213,21 @@ export function useWebRTCRoom({ session, onClosed }: UseWebRTCRoomOptions): Room
     for (const entry of peersRef.current.values()) {
       applyPeerEncodings(entry);
     }
+    // Also update live LiveKit SFU movie/screen senders immediately when quality tier changes!
+    const lkRoom = livekitRoomRef.current;
+    if (lkRoom && lkRoom.state === ConnectionState.Connected) {
+      const profile = QUALITY_PROFILES[effectiveTierRef.current];
+      const videoPub = lkRoom.localParticipant.getTrackPublication(Track.Source.ScreenShare);
+      const videoSender = videoPub?.track?.sender;
+      if (videoSender) {
+        void applySenderEncoding(videoSender, profile.screenVideo);
+      }
+      const audioPub = lkRoom.localParticipant.getTrackPublication(Track.Source.ScreenShareAudio);
+      const audioSender = audioPub?.track?.sender;
+      if (audioSender) {
+        void applySenderEncoding(audioSender, profile.screenAudio);
+      }
+    }
   }, [applyPeerEncodings]);
 
   // Re-apply sender encodings whenever quality, movie mode, screen sharing, or camera pause changes
@@ -901,6 +916,15 @@ export function useWebRTCRoom({ session, onClosed }: UseWebRTCRoomOptions): Room
           const track = pub.track;
           if (!track) return;
           if (pub.source === Track.Source.ScreenShare || pub.source === Track.Source.ScreenShareAudio) {
+            // Keep both movie video & audio receivers on a tight matched buffer to avoid progressive A/V delay
+            const rcv = track.receiver as (RTCRtpReceiver & { jitterBufferTarget?: number | null }) | undefined;
+            if (rcv && 'jitterBufferTarget' in rcv) {
+              try {
+                rcv.jitterBufferTarget = 80;
+              } catch {
+                // Browser may ignore optional jitterBufferTarget
+              }
+            }
             scrStream.addTrack(track.mediaStreamTrack);
             movStream.addTrack(track.mediaStreamTrack);
             if (pub.source === Track.Source.ScreenShareAudio) {
@@ -1684,12 +1708,12 @@ export function useWebRTCRoom({ session, onClosed }: UseWebRTCRoomOptions): Room
             source: Track.Source.ScreenShare,
             name: 'movie-video',
             simulcast: false,
-            // H.264 uses hardware GPU encoding on Windows & Android for smooth 30 FPS playback
+            // H.264 uses hardware GPU encoding & maintain-resolution keeps movies crisp on good networks
             videoCodec: 'h264',
-            degradationPreference: 'maintain-framerate',
+            degradationPreference: 'maintain-resolution',
             videoEncoding: {
               maxBitrate: profile.screenVideo.maxBitrate,
-              maxFramerate: profile.screenVideo.maxFramerate,
+              maxFramerate: 24,
             },
           });
           console.log('[PrivateRoom:HostAudio] LiveKit movie video published (H.264)', {
