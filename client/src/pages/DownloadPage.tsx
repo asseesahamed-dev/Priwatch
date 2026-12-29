@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react';
 import {
   ArrowLeft,
   Clock,
@@ -15,8 +16,58 @@ interface DownloadPageProps {
   downloadOnly?: boolean;
 }
 
+interface LiveReleaseState {
+  version: string;
+  windowsUrl: string | null;
+  androidUrl: string | null;
+  windowsSizeLabel: string | null;
+  androidSizeLabel: string | null;
+}
+
+function formatMb(bytes: number | undefined): string | null {
+  if (!bytes || bytes <= 0) return null;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
 export function DownloadPage({ downloadOnly = false }: DownloadPageProps) {
-  const { version, windowsDownloadUrl, androidDownloadUrl, releasesPageUrl } = RELEASE_CONFIG;
+  const { githubRepo, version: fallbackVersion, windowsDownloadUrl: fallbackWin, androidDownloadUrl: fallbackAnd, releasesPageUrl } = RELEASE_CONFIG;
+
+  const [live, setLive] = useState<LiveReleaseState>({
+    version: fallbackVersion,
+    windowsUrl: fallbackWin,
+    androidUrl: fallbackAnd,
+    windowsSizeLabel: null,
+    androidSizeLabel: null,
+  });
+
+  useEffect(() => {
+    if (!githubRepo) return;
+    let cancelled = false;
+    void fetch(`https://api.github.com/repos/${githubRepo}/releases/latest`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { tag_name?: string; assets?: { name?: string; browser_download_url?: string; size?: number }[] } | null) => {
+        if (cancelled || !data) return;
+        const cleanVer = (data.tag_name || fallbackVersion).replace(/^v/i, '');
+        const assets = Array.isArray(data.assets) ? data.assets : [];
+        const winAsset = assets.find((a) => /Priwatch-Setup\.exe$/i.test(a.name || ''));
+        const andAsset = assets.find((a) => /Priwatch\.apk$/i.test(a.name || ''));
+        setLive({
+          version: cleanVer,
+          windowsUrl: winAsset?.browser_download_url || fallbackWin,
+          androidUrl: andAsset?.browser_download_url || fallbackAnd,
+          windowsSizeLabel: formatMb(winAsset?.size),
+          androidSizeLabel: formatMb(andAsset?.size),
+        });
+      })
+      .catch(() => {
+        // Keep /releases/latest/download/ fallback URLs if GitHub API is unreachable
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [githubRepo, fallbackVersion, fallbackWin, fallbackAnd]);
+
+  const { version, windowsUrl: windowsDownloadUrl, androidUrl: androidDownloadUrl, windowsSizeLabel, androidSizeLabel } = live;
 
   return (
     <div className="min-h-screen bg-[#090d16] text-slate-100 flex flex-col">
@@ -73,7 +124,7 @@ export function DownloadPage({ downloadOnly = false }: DownloadPageProps) {
                   <Monitor className="h-6 w-6" />
                 </div>
                 <span className="rounded-lg border border-slate-700/80 bg-slate-900/70 px-2.5 py-1 font-mono text-[11px] text-slate-300">
-                  v{version} &middot; .exe
+                  v{version} &middot; .exe{windowsSizeLabel ? ` · ${windowsSizeLabel}` : ''}
                 </span>
               </div>
 
@@ -110,7 +161,7 @@ export function DownloadPage({ downloadOnly = false }: DownloadPageProps) {
                   <Smartphone className="h-6 w-6" />
                 </div>
                 <span className="rounded-lg border border-slate-700/80 bg-slate-900/70 px-2.5 py-1 font-mono text-[11px] text-slate-300">
-                  v{version} &middot; .apk
+                  v{version} &middot; .apk{androidSizeLabel ? ` · ${androidSizeLabel}` : ''}
                 </span>
               </div>
 
