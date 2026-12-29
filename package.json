@@ -6,7 +6,7 @@
   "description": "Priwatch — zero-account, privacy-first movie watch party and real-time video conferencing",
   "scripts": {
     "install:all": "npm --prefix server install && npm --prefix client install",
-    "build:shared": "npm --prefix server exec tsc -- -p ../../packages/shared/tsconfig.json && node packages/shared/sync.mjs",
+    "build:shared": "node server/node_modules/typescript/bin/tsc -p packages/shared/tsconfig.json && node packages/shared/sync.mjs",
     "test:shared": "node --test packages/shared/tests/*.test.mjs",
     "dev:server": "npm --prefix server run dev",
     "dev:client": "npm --prefix client run dev",
