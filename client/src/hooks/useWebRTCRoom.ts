@@ -949,6 +949,31 @@ export function useWebRTCRoom({ session, onClosed }: UseWebRTCRoomOptions): Room
             movieStream: movStream.getTracks().length > 0 ? movStream : null,
           },
         }));
+
+        // Backfill LiveKit participant into room list if Socket.IO hasn't delivered participant:joined yet
+        setParticipants((prev) => {
+          if (prev.some((p) => p.id === rp.identity)) return prev;
+          let metaIsHost = false;
+          try {
+            metaIsHost = Boolean(rp.metadata && JSON.parse(rp.metadata)?.isHost);
+          } catch {
+            // ignore metadata parse error
+          }
+          return [
+            ...prev,
+            {
+              id: rp.identity,
+              displayName: rp.name || 'Participant',
+              isHost: metaIsHost,
+              joinedAt: Date.now(),
+              micEnabled: true,
+              camEnabled: camStream.getVideoTracks().length > 0,
+              isScreenSharing: scrStream.getVideoTracks().length > 0,
+              screenHasAudio: scrStream.getAudioTracks().length > 0,
+              connected: true,
+            },
+          ];
+        });
       };
 
       lkRoom.on(
@@ -1708,15 +1733,15 @@ export function useWebRTCRoom({ session, onClosed }: UseWebRTCRoomOptions): Room
             source: Track.Source.ScreenShare,
             name: 'movie-video',
             simulcast: false,
-            // H.264 uses hardware GPU encoding & maintain-resolution keeps movies crisp on good networks
-            videoCodec: 'h264',
+            // VP8 decodes universally on Android (@livekit/react-native-webrtc) + Windows PCs without black screen!
+            videoCodec: 'vp8',
             degradationPreference: 'maintain-resolution',
             videoEncoding: {
               maxBitrate: profile.screenVideo.maxBitrate,
               maxFramerate: 24,
             },
           });
-          console.log('[PrivateRoom:HostAudio] LiveKit movie video published (H.264)', {
+          console.log('[PrivateRoom:HostAudio] LiveKit movie video published (VP8 cross-platform)', {
             publicationSid: vPub.trackSid,
             source: vPub.source,
             maxBitrate: profile.screenVideo.maxBitrate,

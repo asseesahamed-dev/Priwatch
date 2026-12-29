@@ -87,12 +87,15 @@ export function RoomScreen({ session, onClosed }: RoomScreenProps) {
   const [remoteMovieTrack, setRemoteMovieTrack] = useState<any>(null);
   const [remoteCamTracks, setRemoteCamTracks] = useState<Record<string, any>>({});
   const [localCamTrack, setLocalCamTrack] = useState<any>(null);
+  const [livekitParticipants, setLivekitParticipants] = useState<Participant[]>([]);
 
   const socketRef = useRef<Socket | null>(null);
   const lkRoomRef = useRef<LiveKitRoom | null>(null);
   const videoRef = useRef<Video | null>(null);
   const closingRef = useRef(false);
   const hideControlsTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const onClosedRef = useRef(onClosed);
+  onClosedRef.current = onClosed;
 
   const requestAndroidPermissions = useCallback(async () => {
     if (Platform.OS !== 'android') return true;
@@ -116,20 +119,47 @@ export function RoomScreen({ session, onClosed }: RoomScreenProps) {
   const syncLivekitTracks = useCallback((lkRoom: LiveKitRoom) => {
     let foundMovie: any = null;
     const camMap: Record<string, any> = {};
+    const lkPeople: Participant[] = [];
 
     lkRoom.remoteParticipants.forEach((rp: RemoteParticipant) => {
+      let hasCam = false;
+      let hasShare = false;
+      let hasShareAudio = false;
       rp.trackPublications.forEach((pub: TrackPublication) => {
         if (!pub.track) return;
         if (pub.source === Track.Source.ScreenShare) {
           foundMovie = pub.track;
+          hasShare = true;
+        } else if (pub.source === Track.Source.ScreenShareAudio) {
+          hasShareAudio = true;
         } else if (pub.source === Track.Source.Camera) {
           camMap[rp.identity] = pub.track;
+          hasCam = true;
         }
+      });
+
+      let metaIsHost = false;
+      try {
+        metaIsHost = Boolean(rp.metadata && JSON.parse(rp.metadata)?.isHost);
+      } catch {
+        // ignore metadata parse error
+      }
+      lkPeople.push({
+        id: rp.identity,
+        displayName: rp.name || (metaIsHost ? 'Host' : 'Participant'),
+        isHost: metaIsHost,
+        joinedAt: Date.now(),
+        micEnabled: true,
+        camEnabled: hasCam,
+        isScreenSharing: hasShare,
+        screenHasAudio: hasShareAudio,
+        connected: true,
       });
     });
 
     setRemoteMovieTrack(foundMovie);
     setRemoteCamTracks(camMap);
+    setLivekitParticipants(lkPeople);
 
     const localPub = lkRoom.localParticipant.getTrackPublication(Track.Source.Camera);
     setLocalCamTrack(localPub?.track || null);
@@ -145,7 +175,8 @@ export function RoomScreen({ session, onClosed }: RoomScreenProps) {
 
       const socket = io(SERVER_URL, {
         auth: { token: session.sessionToken },
-        transports: ['websocket', 'polling'],
+        // polling-first fallback handles mobile NATs and Render proxy cleanly
+        transports: ['polling', 'websocket'],
         reconnection: true,
         reconnectionAttempts: Infinity,
         reconnectionDelay: 1000,
@@ -155,7 +186,7 @@ export function RoomScreen({ session, onClosed }: RoomScreenProps) {
 
       socket.on('connect', () => {
         setConnected(true);
-        socket.emit('media:state', { micEnabled, camEnabled });
+        socket.emit('media:state', { micEnabled: true, camEnabled: true });
       });
       socket.on('disconnect', () => {
         if (!closingRef.current) setConnected(false);
@@ -197,11 +228,11 @@ export function RoomScreen({ session, onClosed }: RoomScreenProps) {
       });
       socket.on('room:removed', () => {
         closingRef.current = true;
-        onClosed('removed', session.roomName);
+        onClosedRef.current('removed', session.roomName);
       });
       socket.on('room:closed', (payload: { reason?: ClosedReason }) => {
         closingRef.current = true;
-        onClosed(payload?.reason || 'host-closed', session.roomName);
+        onClosedRef.current(payload?.reason || 'host-closed', session.roomName);
       });
 
       // Connect to LiveKit Cloud SFU for real-time audio, camera & movie streaming!
@@ -226,20 +257,63 @@ export function RoomScreen({ session, onClosed }: RoomScreenProps) {
           const lkRoom = new LiveKitRoom({ adaptiveStream: false, dynacast: false });
           lkRoomRef.current = lkRoom;
 
+          const subscribeAll = (lk: LiveKitRoom) => {
+            lk.remoteParticipants.forEach((rp) => {
+              rp.trackPublications.forEach((pub) => {
+                try {
+                  if (!pub.isSubscribed) pub.setSubscribed(true);
+                } catch {
+                  // noop
+                }
+              });
+            });
+            syncLivekitTracks(lk);
+          };
+
+          lkRoom.on(RoomEvent.TrackPublished, (pub) => {
+            try {
+              if (!pub.isSubscribed) pub.setSubscribed(true);
+            } catch {
+              // noop
+            }
+            syncLivekitTracks(lkRoom);
+          });
           lkRoom.on(RoomEvent.TrackSubscribed, () => syncLivekitTracks(lkRoom));
           lkRoom.on(RoomEvent.TrackUnsubscribed, () => syncLivekitTracks(lkRoom));
+          lkRoom.on(RoomEvent.TrackUnmuted, () => syncLivekitTracks(lkRoom));
+          lkRoom.on(RoomEvent.TrackMuted, () => syncLivekitTracks(lkRoom));
           lkRoom.on(RoomEvent.LocalTrackPublished, () => syncLivekitTracks(lkRoom));
+          lkRoom.on(RoomEvent.LocalTrackUnpublished, () => syncLivekitTracks(lkRoom));
+          lkRoom.on(RoomEvent.ParticipantConnected, () => subscribeAll(lkRoom));
           lkRoom.on(RoomEvent.ParticipantDisconnected, () => syncLivekitTracks(lkRoom));
+          lkRoom.on(RoomEvent.Reconnected, () => subscribeAll(lkRoom));
 
-          await lkRoom.connect(session.livekitUrl, session.livekitToken);
+          await lkRoom.connect(session.livekitUrl, session.livekitToken, {
+            autoSubscribe: true,
+          });
           if (cancelled) {
             await lkRoom.disconnect();
             return;
           }
 
-          await lkRoom.localParticipant.setMicrophoneEnabled(true);
-          await lkRoom.localParticipant.setCameraEnabled(true);
-          syncLivekitTracks(lkRoom);
+          // Enable mic and camera independently so one failing never blocks the other or track sync!
+          try {
+            await lkRoom.localParticipant.setMicrophoneEnabled(true);
+          } catch (micErr) {
+            setMicEnabled(false);
+            setMediaNotice(
+              micErr instanceof Error ? `Mic unavailable: ${micErr.message}` : 'Microphone unavailable.'
+            );
+          }
+          try {
+            await lkRoom.localParticipant.setCameraEnabled(true);
+          } catch (camErr) {
+            setCamEnabled(false);
+            setMediaNotice(
+              camErr instanceof Error ? `Camera unavailable: ${camErr.message}` : 'Camera unavailable.'
+            );
+          }
+          subscribeAll(lkRoom);
         } catch (err) {
           setMediaNotice(
             err instanceof Error
@@ -275,7 +349,7 @@ export function RoomScreen({ session, onClosed }: RoomScreenProps) {
       socketRef.current?.removeAllListeners();
       socketRef.current?.disconnect();
     };
-  }, [session, onClosed, requestAndroidPermissions, syncLivekitTracks]);
+  }, [session, requestAndroidPermissions, syncLivekitTracks]);
 
   const toggleMic = async () => {
     const next = !micEnabled;
@@ -419,7 +493,27 @@ export function RoomScreen({ session, onClosed }: RoomScreenProps) {
     }
   };
 
-  const otherParticipants = participants.filter((p) => p.id !== session.participantId);
+  // Merge Socket.IO participants + LiveKit remote participants + self so cross-platform list is ALWAYS complete!
+  const mergedParticipantsMap = new Map<string, Participant>();
+  mergedParticipantsMap.set(session.participantId, {
+    id: session.participantId,
+    displayName: session.displayName,
+    isHost: session.isHost,
+    joinedAt: Date.now(),
+    micEnabled,
+    camEnabled,
+    isScreenSharing: false,
+    screenHasAudio: false,
+    connected,
+  });
+  for (const p of livekitParticipants) {
+    mergedParticipantsMap.set(p.id, p);
+  }
+  for (const p of participants) {
+    mergedParticipantsMap.set(p.id, p);
+  }
+  const allParticipants = Array.from(mergedParticipantsMap.values());
+  const otherParticipants = allParticipants.filter((p) => p.id !== session.participantId);
   const showMovieStage = Boolean(remoteMovieTrack || watchParty?.active || localMovieUri);
 
   return (
@@ -439,7 +533,7 @@ export function RoomScreen({ session, onClosed }: RoomScreenProps) {
                 {roomLocked && <Lock color="#fbbf24" size={13} />}
               </View>
               <Text style={styles.statusText}>
-                {connected ? '● Connected' : '○ Reconnecting…'} · {participants.length || 1} in room
+                {connected ? '● Connected' : '○ Reconnecting…'} · {allParticipants.length} in room
               </Text>
             </View>
           </View>
@@ -474,9 +568,12 @@ export function RoomScreen({ session, onClosed }: RoomScreenProps) {
       <Pressable style={styles.stage} onPress={handleFullscreenStagePress}>
         {remoteMovieTrack ? (
           <VideoView
+            key={remoteMovieTrack.sid || remoteMovieTrack.mediaStream?.toURL?.() || 'movie'}
             style={styles.fullVideo}
             videoTrack={remoteMovieTrack}
             objectFit={fitMode}
+            mirror={false}
+            zOrder={0}
           />
         ) : localMovieUri && session.isHost ? (
           <Video
@@ -639,7 +736,14 @@ export function RoomScreen({ session, onClosed }: RoomScreenProps) {
               {/* Self card */}
               <View style={styles.thumbCard}>
                 {camEnabled && localCamTrack ? (
-                  <VideoView style={styles.thumbVideo} videoTrack={localCamTrack} mirror objectFit="cover" />
+                  <VideoView
+                    key={localCamTrack.sid || 'self-cam'}
+                    style={styles.thumbVideo}
+                    videoTrack={localCamTrack}
+                    mirror
+                    objectFit="cover"
+                    zOrder={1}
+                  />
                 ) : (
                   <View style={styles.avatarCircle}>
                     <Text style={styles.avatarText}>{getInitials(session.displayName)}</Text>
@@ -654,8 +758,15 @@ export function RoomScreen({ session, onClosed }: RoomScreenProps) {
                 const track = remoteCamTracks[p.id];
                 return (
                   <View key={p.id} style={styles.thumbCard}>
-                    {p.camEnabled && track ? (
-                      <VideoView style={styles.thumbVideo} videoTrack={track} objectFit="cover" />
+                    {track && p.camEnabled !== false ? (
+                      <VideoView
+                        key={track.sid || p.id}
+                        style={styles.thumbVideo}
+                        videoTrack={track}
+                        mirror={false}
+                        objectFit="cover"
+                        zOrder={1}
+                      />
                     ) : (
                       <View style={[styles.avatarCircle, { backgroundColor: '#312e81' }]}>
                         <Text style={styles.avatarText}>{getInitials(p.displayName)}</Text>
@@ -744,14 +855,14 @@ export function RoomScreen({ session, onClosed }: RoomScreenProps) {
         <View style={styles.modalBackdrop}>
           <View style={styles.modalCard}>
             <View style={styles.modalHeader}>
-              <Text style={styles.modalTitle}>Participants ({participants.length})</Text>
+              <Text style={styles.modalTitle}>Participants ({allParticipants.length})</Text>
               <Pressable onPress={() => setShowParticipants(false)}>
                 <X color="#94a3b8" size={20} />
               </Pressable>
             </View>
 
             <ScrollView style={{ maxHeight: 340 }}>
-              {participants.map((p) => {
+              {allParticipants.map((p) => {
                 const isSelf = p.id === session.participantId;
                 return (
                   <View key={p.id} style={styles.personRow}>
