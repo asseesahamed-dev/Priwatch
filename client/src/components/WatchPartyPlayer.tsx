@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type ChangeEvent, type FormEvent, type PointerEvent as ReactPointerEvent } from 'react';
 import {
   BUFFER_MODE_LIST,
   computeSyncAction,
@@ -141,6 +141,17 @@ export function WatchPartyPlayer({
   const attachedMovieVideoSigRef = useRef<string>('');
   const attachedMovieAudioSigRef = useRef<string>('');
   const isSeekingRef = useRef(false);
+  const isDraggingSeekRef = useRef(false);
+  const seekTrackRef = useRef<HTMLDivElement | null>(null);
+  const seekBaseOffsetSecRef = useRef(0);
+  const currentTimeRef = useRef(0);
+  const pendingSeekTargetRef = useRef<number | null>(null);
+  const seekLockTimerRef = useRef<number | null>(null);
+  const seekRequestIdRef = useRef(0);
+  const controlsHideTimerRef = useRef<number | null>(null);
+  const isHoveringControlsRef = useRef(false);
+  const bufferMenuOpenRef = useRef(false);
+  const effectiveIsPlayingRef = useRef(false);
   const lastReportedRef = useRef<{ status: SyncStatus; at: number }>({ status: 'synced', at: 0 });
 
   const [urlInput, setUrlInput] = useState('');
@@ -171,6 +182,10 @@ export function WatchPartyPlayer({
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [pipDismissed, setPipDismissed] = useState(false);
   const [bufferMenuOpen, setBufferMenuOpen] = useState(false);
+  const [controlsVisible, setControlsVisible] = useState(true);
+  const [isDraggingSeek, setIsDraggingSeek] = useState(false);
+  const [hoverTime, setHoverTime] = useState<number | null>(null);
+  const [hoverPct, setHoverPct] = useState(0);
   const [syncBadge, setSyncBadge] = useState<{ status: SyncStatus; driftMs: number }>({
     status: 'synced',
     driftMs: 0,
@@ -194,6 +209,14 @@ export function WatchPartyPlayer({
         window.clearInterval(audioPollTimerRef.current);
         audioPollTimerRef.current = null;
       }
+      if (seekLockTimerRef.current) {
+        window.clearTimeout(seekLockTimerRef.current);
+        seekLockTimerRef.current = null;
+      }
+      if (controlsHideTimerRef.current) {
+        window.clearTimeout(controlsHideTimerRef.current);
+        controlsHideTimerRef.current = null;
+      }
       if (audioCtxRef.current) {
         void audioCtxRef.current.close().catch(() => {});
         audioCtxRef.current = null;
@@ -215,11 +238,23 @@ export function WatchPartyPlayer({
         window.clearInterval(audioPollTimerRef.current);
         audioPollTimerRef.current = null;
       }
+      if (seekLockTimerRef.current) {
+        window.clearTimeout(seekLockTimerRef.current);
+        seekLockTimerRef.current = null;
+      }
+      if (controlsHideTimerRef.current) {
+        window.clearTimeout(controlsHideTimerRef.current);
+        controlsHideTimerRef.current = null;
+      }
       setLocalFileUrl(null);
       setIsDesktopLocalStream(false);
       setDesktopFilePath(null);
       setDesktopStreamMode(null);
       setSeekBaseOffsetSec(0);
+      seekBaseOffsetSecRef.current = 0;
+      pendingSeekTargetRef.current = null;
+      isSeekingRef.current = false;
+      currentTimeRef.current = 0;
       setLargeFileNotice(null);
       setIsStreamingLive(false);
       setStreamHasAudio(false);
@@ -772,6 +807,100 @@ export function WatchPartyPlayer({
     return () => document.removeEventListener('fullscreenchange', onFs);
   }, []);
 
+  // Keep refs synchronized for auto-hide timers and rapid seek actions
+  useEffect(() => {
+    seekBaseOffsetSecRef.current = seekBaseOffsetSec;
+  }, [seekBaseOffsetSec]);
+
+  useEffect(() => {
+    currentTimeRef.current = currentTime;
+  }, [currentTime]);
+
+  useEffect(() => {
+    bufferMenuOpenRef.current = bufferMenuOpen;
+  }, [bufferMenuOpen]);
+
+  const effectiveIsPlayingForTimer = isViewerLiveStream
+    ? Boolean(watchParty?.isPlaying)
+    : isPlayingLocal;
+
+  useEffect(() => {
+    effectiveIsPlayingRef.current = effectiveIsPlayingForTimer;
+  }, [effectiveIsPlayingForTimer]);
+
+  const clearControlsHideTimer = useCallback(() => {
+    if (controlsHideTimerRef.current) {
+      window.clearTimeout(controlsHideTimerRef.current);
+      controlsHideTimerRef.current = null;
+    }
+  }, []);
+
+  const scheduleControlsHide = useCallback(() => {
+    clearControlsHideTimer();
+    if (
+      !effectiveIsPlayingRef.current ||
+      isDraggingSeekRef.current ||
+      isHoveringControlsRef.current ||
+      bufferMenuOpenRef.current
+    ) {
+      return;
+    }
+    controlsHideTimerRef.current = window.setTimeout(() => {
+      if (
+        effectiveIsPlayingRef.current &&
+        !isDraggingSeekRef.current &&
+        !isHoveringControlsRef.current &&
+        !bufferMenuOpenRef.current
+      ) {
+        setControlsVisible(false);
+      }
+    }, 3200);
+  }, [clearControlsHideTimer]);
+
+  const revealControls = useCallback(() => {
+    setControlsVisible(true);
+    scheduleControlsHide();
+  }, [scheduleControlsHide]);
+
+  // Keep overlay visible when paused, dragging, or menu is open; auto-hide while playing
+  useEffect(() => {
+    if (!watchParty?.active || !effectiveIsPlayingForTimer || bufferMenuOpen || isDraggingSeek || needsTapToPlay || videoError) {
+      clearControlsHideTimer();
+      setControlsVisible(true);
+      return;
+    }
+    scheduleControlsHide();
+    return () => clearControlsHideTimer();
+  }, [
+    watchParty?.active,
+    effectiveIsPlayingForTimer,
+    bufferMenuOpen,
+    isDraggingSeek,
+    needsTapToPlay,
+    videoError,
+    scheduleControlsHide,
+    clearControlsHideTimer,
+  ]);
+
+  const releaseSeekLockSoon = useCallback((ms = 1800) => {
+    if (seekLockTimerRef.current) {
+      window.clearTimeout(seekLockTimerRef.current);
+    }
+    seekLockTimerRef.current = window.setTimeout(() => {
+      isSeekingRef.current = false;
+      pendingSeekTargetRef.current = null;
+      seekLockTimerRef.current = null;
+    }, ms);
+  }, []);
+
+  const getEffectiveDuration = useCallback((): number => {
+    const el = videoRef.current;
+    if (duration > 0) return duration;
+    if (el && Number.isFinite(el.duration) && el.duration > 0) return el.duration;
+    if (watchParty?.durationSec && watchParty.durationSec > 0) return watchParty.durationSec;
+    return 0;
+  }, [duration, watchParty?.durationSec]);
+
   const updateResolution = () => {
     const el = videoRef.current;
     if (!el || !el.videoHeight) return;
@@ -808,6 +937,9 @@ export function WatchPartyPlayer({
       setDesktopFilePath(filePath);
       setDesktopStreamMode(info.mode);
       setSeekBaseOffsetSec(0);
+      seekBaseOffsetSecRef.current = 0;
+      pendingSeekTargetRef.current = null;
+      isSeekingRef.current = false;
       if (info.durationSec > 0) {
         setDuration(info.durationSec);
         onHostDurationDetected?.(info.durationSec);
@@ -918,11 +1050,17 @@ export function WatchPartyPlayer({
     }
   };
 
-  const handleHostSeekCommit = (newTime: number) => {
+  const handleHostSeekCommit = useCallback((newTime: number) => {
     const el = videoRef.current;
     if (!el || !isHost) return;
-    const clamped = Math.max(0, duration > 0 ? Math.min(duration, newTime) : newTime);
-    isSeekingRef.current = false;
+    const totalDur = getEffectiveDuration();
+    const clamped = Math.max(0, totalDur > 0 ? Math.min(totalDur, newTime) : newTime);
+    pendingSeekTargetRef.current = clamped;
+    currentTimeRef.current = clamped;
+    setCurrentTime(clamped);
+    isSeekingRef.current = true;
+    releaseSeekLockSoon(desktopStreamMode === 'remux' || desktopStreamMode === 'transcode' ? 4000 : 1800);
+    revealControls();
 
     // For live FFmpeg remux/transcode streams (MKV/HEVC/AC3), restart FFmpeg cleanly at the sought timestamp!
     if (
@@ -930,43 +1068,189 @@ export function WatchPartyPlayer({
       desktopFilePath &&
       (desktopStreamMode === 'remux' || desktopStreamMode === 'transcode')
     ) {
-      setSeekBaseOffsetSec(clamped);
-      setCurrentTime(clamped);
+      const requestId = ++seekRequestIdRef.current;
       void startNativeSmartMovieStream(desktopFilePath, clamped)
         .then((info) => {
+          if (requestId !== seekRequestIdRef.current) return;
+          seekBaseOffsetSecRef.current = clamped;
+          setSeekBaseOffsetSec(clamped);
+          setCurrentTime(clamped);
+          currentTimeRef.current = clamped;
           setLocalFileUrl(info.url);
           onControl({
             action: 'seek',
             currentTime: clamped,
-            durationSec: duration > 0 ? duration : info.durationSec || undefined,
+            durationSec: totalDur > 0 ? totalDur : info.durationSec || undefined,
             playbackRate: el.playbackRate,
             isPlaying: true,
           });
           onHostSeekCommitNotify?.(clamped);
         })
         .catch((err) => {
+          if (requestId !== seekRequestIdRef.current) return;
+          isSeekingRef.current = false;
+          pendingSeekTargetRef.current = null;
           setVideoError(err instanceof Error ? err.message : 'Seek failed.');
         });
       return;
     }
 
-    el.currentTime = clamped;
-    setCurrentTime(clamped);
+    try {
+      el.currentTime = clamped;
+    } catch {
+      // Metadata not ready yet; keep UI optimistic until seekable
+      isSeekingRef.current = false;
+      pendingSeekTargetRef.current = null;
+      return;
+    }
     onControl({
       action: 'seek',
       currentTime: clamped,
-      durationSec: Number.isFinite(el.duration) && el.duration > 0 ? el.duration : undefined,
+      durationSec: totalDur > 0 ? totalDur : undefined,
       playbackRate: el.playbackRate,
       isPlaying: !el.paused,
     });
     onHostSeekCommitNotify?.(clamped);
-  };
+  }, [
+    isHost,
+    getEffectiveDuration,
+    releaseSeekLockSoon,
+    desktopStreamMode,
+    revealControls,
+    isDesktopLocalStream,
+    desktopFilePath,
+    onControl,
+    onHostSeekCommitNotify,
+  ]);
 
-  const handleHostSkip = (deltaSec: number) => {
+  const handleHostSkip = useCallback((deltaSec: number) => {
     const el = videoRef.current;
     if (!el || !isHost) return;
-    handleHostSeekCommit(seekBaseOffsetSec + el.currentTime + deltaSec);
+    const baseTime =
+      pendingSeekTargetRef.current !== null
+        ? pendingSeekTargetRef.current
+        : seekBaseOffsetSecRef.current + (Number.isFinite(el.currentTime) ? el.currentTime : 0);
+    handleHostSeekCommit(baseTime + deltaSec);
+  }, [isHost, handleHostSeekCommit]);
+
+  const getSeekTimeFromClientX = useCallback(
+    (clientX: number): { time: number; pct: number } => {
+      const track = seekTrackRef.current;
+      const totalDur = getEffectiveDuration();
+      if (!track || totalDur <= 0) {
+        return { time: 0, pct: 0 };
+      }
+      const rect = track.getBoundingClientRect();
+      const ratio = rect.width > 0 ? Math.max(0, Math.min(1, (clientX - rect.left) / rect.width)) : 0;
+      return { time: ratio * totalDur, pct: ratio * 100 };
+    },
+    [getEffectiveDuration]
+  );
+
+  const handleSeekPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (!isHost) return;
+    const totalDur = getEffectiveDuration();
+    if (totalDur <= 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    isDraggingSeekRef.current = true;
+    setIsDraggingSeek(true);
+    isSeekingRef.current = true;
+    const { time, pct } = getSeekTimeFromClientX(e.clientX);
+    currentTimeRef.current = time;
+    setCurrentTime(time);
+    setHoverTime(time);
+    setHoverPct(pct);
+    revealControls();
   };
+
+  const handleSeekPointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const totalDur = getEffectiveDuration();
+    if (totalDur <= 0) return;
+    const { time, pct } = getSeekTimeFromClientX(e.clientX);
+    setHoverTime(time);
+    setHoverPct(pct);
+    if (isDraggingSeekRef.current && isHost) {
+      currentTimeRef.current = time;
+      setCurrentTime(time);
+      revealControls();
+    }
+  };
+
+  const handleSeekPointerUp = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (!isDraggingSeekRef.current) return;
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {
+      // Ignore if pointer capture already released
+    }
+    const { time } = getSeekTimeFromClientX(e.clientX);
+    isDraggingSeekRef.current = false;
+    setIsDraggingSeek(false);
+    handleHostSeekCommit(time);
+  };
+
+  const handleSeekPointerCancel = () => {
+    if (!isDraggingSeekRef.current) return;
+    isDraggingSeekRef.current = false;
+    setIsDraggingSeek(false);
+    isSeekingRef.current = false;
+    scheduleControlsHide();
+  };
+
+  // Host keyboard shortcuts: Space/K play-pause, Left/Right seek -10s/+10s, F fullscreen
+  useEffect(() => {
+    if (!watchParty?.active || !isHost) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName?.toLowerCase();
+      if (tag === 'input' || tag === 'textarea' || tag === 'select' || target?.isContentEditable) {
+        return;
+      }
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        handleHostSkip(-10);
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        handleHostSkip(10);
+      } else if (e.key === ' ' || e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        revealControls();
+        const el = videoRef.current;
+        if (!el) return;
+        if (el.paused) {
+          void el.play().catch(() => {});
+          onControl({
+            action: 'play',
+            currentTime: seekBaseOffsetSecRef.current + el.currentTime,
+            durationSec: getEffectiveDuration() || undefined,
+            playbackRate: el.playbackRate,
+            isPlaying: true,
+          });
+        } else {
+          el.pause();
+          onControl({
+            action: 'pause',
+            currentTime: seekBaseOffsetSecRef.current + el.currentTime,
+            durationSec: getEffectiveDuration() || undefined,
+            playbackRate: el.playbackRate,
+            isPlaying: false,
+          });
+        }
+      } else if (e.key.toLowerCase() === 'f') {
+        e.preventDefault();
+        revealControls();
+        if (!document.fullscreenElement && stageRef.current?.requestFullscreen) {
+          void stageRef.current.requestFullscreen().catch(() => {});
+        } else if (document.fullscreenElement && document.exitFullscreen) {
+          void document.exitFullscreen().catch(() => {});
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [watchParty?.active, isHost, handleHostSkip, revealControls, onControl, getEffectiveDuration]);
 
   const handleHostRateChange = (rate: number) => {
     const el = videoRef.current;
@@ -1155,13 +1439,50 @@ export function WatchPartyPlayer({
       ? 'bg-indigo-500/20 text-indigo-200 border-indigo-500/30'
       : 'bg-emerald-500/20 text-emerald-200 border-emerald-500/30';
 
+  const effectiveDuration = getEffectiveDuration();
+  const progressPct =
+    effectiveDuration > 0
+      ? Math.max(0, Math.min(100, (currentTime / effectiveDuration) * 100))
+      : 0;
+  const bufferedPct =
+    !isHost && bufferActive && effectiveDuration > 0 && bufferedAheadSec > 0
+      ? Math.max(progressPct, Math.min(100, ((currentTime + bufferedAheadSec) / effectiveDuration) * 100))
+      : progressPct;
+
   return (
     <div
       ref={stageRef}
-      className="relative flex h-full w-full flex-col overflow-hidden rounded-2xl border border-indigo-500/30 bg-[#04070d] shadow-2xl"
+      onMouseMove={revealControls}
+      onPointerDown={revealControls}
+      onMouseLeave={() => {
+        if (
+          effectiveIsPlaying &&
+          !isDraggingSeekRef.current &&
+          !bufferMenuOpenRef.current
+        ) {
+          clearControlsHideTimer();
+          setControlsVisible(false);
+        }
+      }}
+      className={`relative flex h-full w-full flex-col overflow-hidden rounded-2xl border border-indigo-500/30 bg-[#04070d] shadow-2xl ${
+        !controlsVisible && effectiveIsPlaying ? 'cursor-none' : ''
+      }`}
     >
-      {/* Top Status Bar */}
-      <div className="z-10 flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 bg-[#090e1a]/95 px-3 py-2">
+      {/* Top Status Bar — smoothly auto-hides while movie is playing */}
+      <div
+        onMouseEnter={() => {
+          isHoveringControlsRef.current = true;
+          clearControlsHideTimer();
+          setControlsVisible(true);
+        }}
+        onMouseLeave={() => {
+          isHoveringControlsRef.current = false;
+          scheduleControlsHide();
+        }}
+        className={`absolute top-0 inset-x-0 z-20 flex flex-wrap items-center justify-between gap-2 bg-gradient-to-b from-black/85 via-black/55 to-transparent px-3.5 pt-2.5 pb-6 transition-opacity duration-300 ${
+          controlsVisible ? 'opacity-100' : 'opacity-0 pointer-events-none'
+        }`}
+      >
         <div className="flex min-w-0 items-center gap-2">
           <Film className="h-4 w-4 shrink-0 text-indigo-400" />
           <span className="truncate text-xs sm:text-sm font-medium text-white max-w-[160px] sm:max-w-[280px]">
@@ -1270,11 +1591,12 @@ export function WatchPartyPlayer({
             setVideoError(null);
 
             if (isHostLocalStream) {
-              // Automatically start playback & capture WebRTC movie stream!
+              // Automatically start playback & capture WebRTC movie stream (preserving sought offset on FFmpeg restart!)
+              const startOffset = seekBaseOffsetSecRef.current;
               onControl({
                 action: 'play',
-                currentTime: 0,
-                durationSec: dur > 0 ? dur : undefined,
+                currentTime: startOffset,
+                durationSec: dur > 0 ? dur : (duration > 0 ? duration : undefined),
                 playbackRate: el.playbackRate,
                 isPlaying: true,
               });
@@ -1303,8 +1625,26 @@ export function WatchPartyPlayer({
             if (e.currentTarget.videoWidth > 0) {
               setHasFirstFrame(true);
               setIsBuffering(false);
+              if (isSeekingRef.current && (desktopStreamMode === 'remux' || desktopStreamMode === 'transcode')) {
+                isSeekingRef.current = false;
+                pendingSeekTargetRef.current = null;
+                if (seekLockTimerRef.current) {
+                  window.clearTimeout(seekLockTimerRef.current);
+                  seekLockTimerRef.current = null;
+                }
+              }
               updateResolution();
               if (!isHost) reportSync('synced', 0, true);
+            }
+          }}
+          onSeeked={() => {
+            if (seekLockTimerRef.current) {
+              window.clearTimeout(seekLockTimerRef.current);
+              seekLockTimerRef.current = null;
+            }
+            if (!isDraggingSeekRef.current) {
+              isSeekingRef.current = false;
+              pendingSeekTargetRef.current = null;
             }
           }}
           onResize={(e) => {
@@ -1367,6 +1707,7 @@ export function WatchPartyPlayer({
             reportSync('buffering', 0, true);
           }}
           onClick={() => {
+            revealControls();
             if (isHost) handleHostPlayPause();
           }}
           className={`h-full w-full ${
@@ -1416,7 +1757,9 @@ export function WatchPartyPlayer({
                   });
                 });
             }}
-            className="absolute bottom-5 left-1/2 -translate-x-1/2 z-20 inline-flex items-center gap-2 rounded-full bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white shadow-2xl shadow-indigo-950/60 hover:bg-indigo-500 active:scale-95 transition cursor-pointer"
+            className={`absolute left-1/2 -translate-x-1/2 z-20 inline-flex items-center gap-2 rounded-full bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white shadow-2xl shadow-indigo-950/60 hover:bg-indigo-500 active:scale-95 transition-all cursor-pointer ${
+              controlsVisible ? 'bottom-20' : 'bottom-5'
+            }`}
           >
             <Volume2 className="h-4 w-4" />
             <span>Enable Movie Audio</span>
@@ -1528,114 +1871,174 @@ export function WatchPartyPlayer({
         )}
       </div>
 
-      {/* Synchronized Control Bar */}
-      <div className="shrink-0 border-t border-slate-800/80 bg-[#090e1a]/95 px-3 py-2.5">
-        <div className="flex items-center gap-2">
-          {/* Play/Pause */}
-          <button
-            type="button"
-            disabled={!isHost}
-            onClick={handleHostPlayPause}
-            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-slate-800 text-white hover:bg-indigo-600 disabled:opacity-45 disabled:hover:bg-slate-800 cursor-pointer disabled:cursor-not-allowed transition"
-            title={isHost ? (effectiveIsPlaying ? 'Pause for everyone' : 'Play for everyone') : 'Host controls playback'}
-          >
-            {effectiveIsPlaying ? <Pause className="h-4 w-4" /> : <Play className="h-4 w-4" />}
-          </button>
-
-          {/* Host Seek -10s / +10s */}
-          {isHost && (
-            <>
-              <button
-                type="button"
-                onClick={() => handleHostSkip(-10)}
-                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-300 hover:bg-slate-800 hover:text-white cursor-pointer"
-                title="Back 10 seconds"
-              >
-                <RotateCcw className="h-3.5 w-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={() => handleHostSkip(10)}
-                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-300 hover:bg-slate-800 hover:text-white cursor-pointer"
-                title="Forward 10 seconds"
-              >
-                <RotateCw className="h-3.5 w-3.5" />
-              </button>
-            </>
-          )}
-
-          <span className="w-12 shrink-0 text-right font-mono text-[11px] text-slate-300 tabular-nums">
+      {/* Synchronized Disappearing Overlay Control Bar */}
+      <div
+        onMouseEnter={() => {
+          isHoveringControlsRef.current = true;
+          clearControlsHideTimer();
+          setControlsVisible(true);
+        }}
+        onMouseLeave={() => {
+          isHoveringControlsRef.current = false;
+          scheduleControlsHide();
+        }}
+        className={`absolute bottom-0 inset-x-0 z-20 bg-gradient-to-t from-black/95 via-black/75 to-transparent px-3.5 pt-8 pb-3 transition-opacity duration-300 ${
+          controlsVisible ? 'opacity-100' : 'opacity-0 pointer-events-none'
+        }`}
+      >
+        {/* Top Row: Full-Width Draggable Video Progress Bar */}
+        <div className="mb-1.5 flex items-center gap-2.5">
+          <span className="w-12 shrink-0 text-right font-mono text-[11px] text-slate-200 tabular-nums drop-shadow">
             {formatClock(currentTime)}
           </span>
 
-          {/* Scrubber / Synced Host Timeline */}
-          <input
-            type="range"
-            min={0}
-            max={duration > 0 ? duration : 100}
-            step={0.5}
-            value={Math.min(currentTime, duration > 0 ? duration : 100)}
-            disabled={!isHost}
-            onChange={(e) => {
-              isSeekingRef.current = true;
-              setCurrentTime(Number(e.target.value));
-            }}
-            onMouseUp={(e) => handleHostSeekCommit(Number((e.target as HTMLInputElement).value))}
-            onTouchEnd={(e) => handleHostSeekCommit(Number((e.target as HTMLInputElement).value))}
-            onKeyUp={(e) => handleHostSeekCommit(Number((e.target as HTMLInputElement).value))}
-            className="h-1.5 flex-1 accent-indigo-500 cursor-pointer disabled:opacity-70 disabled:cursor-not-allowed"
+          <div
+            ref={seekTrackRef}
+            role="slider"
+            tabIndex={isHost ? 0 : -1}
             aria-label="Movie playback position"
-          />
-
-          <span className="w-12 shrink-0 font-mono text-[11px] text-slate-400 tabular-nums">
-            {formatClock(duration)}
-          </span>
-
-          {/* Speed selector */}
-          <select
-            value={playbackRate}
-            disabled={!isHost}
-            onChange={(e) => handleHostRateChange(Number(e.target.value))}
-            className="rounded-lg border border-slate-700 bg-slate-800 px-1.5 py-1 text-[11px] font-medium text-slate-200 disabled:opacity-50 cursor-pointer disabled:cursor-not-allowed"
-            aria-label="Playback speed"
-            title={isHost ? 'Playback speed (synced to everyone)' : 'Synced to host speed'}
-          >
-            <option value={0.5}>0.5x</option>
-            <option value={0.75}>0.75x</option>
-            <option value={1}>1x</option>
-            <option value={1.25}>1.25x</option>
-            <option value={1.5}>1.5x</option>
-            <option value={2}>2x</option>
-          </select>
-
-          {/* Local player volume */}
-          <button
-            type="button"
-            onClick={() => setLocalMuted((m) => !m)}
-            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-300 hover:bg-slate-800 hover:text-white cursor-pointer"
-            title={localMuted || speakerMuted ? 'Unmute movie' : 'Mute movie'}
-          >
-            {localMuted || speakerMuted ? (
-              <VolumeX className="h-4 w-4 text-rose-400" />
-            ) : (
-              <Volume2 className="h-4 w-4" />
-            )}
-          </button>
-
-          <input
-            type="range"
-            min={0}
-            max={1}
-            step={0.05}
-            value={localMuted ? 0 : localVolume}
-            onChange={(e) => {
-              const v = Number(e.target.value);
-              setLocalVolume(v);
-              if (v > 0) setLocalMuted(false);
+            aria-valuemin={0}
+            aria-valuemax={Math.round(effectiveDuration)}
+            aria-valuenow={Math.round(currentTime)}
+            aria-disabled={!isHost}
+            onPointerDown={handleSeekPointerDown}
+            onPointerMove={handleSeekPointerMove}
+            onPointerUp={handleSeekPointerUp}
+            onPointerCancel={handleSeekPointerCancel}
+            onPointerLeave={() => {
+              if (!isDraggingSeekRef.current) setHoverTime(null);
             }}
-            className="hidden sm:block w-16 h-1.5 accent-indigo-500 cursor-pointer"
-            aria-label="Movie volume"
-          />
+            className={`group/seek relative flex h-7 flex-1 items-center select-none touch-none ${
+              isHost ? 'cursor-pointer' : 'cursor-default opacity-85'
+            }`}
+          >
+            {/* Floating hover/drag timestamp preview */}
+            {isHost && hoverTime !== null && (
+              <div
+                style={{ left: `${hoverPct}%` }}
+                className="pointer-events-none absolute -top-7 -translate-x-1/2 rounded-md border border-white/15 bg-black/90 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-white shadow-lg tabular-nums"
+              >
+                {formatClock(hoverTime)}
+              </div>
+            )}
+
+            {/* Track background */}
+            <div className="relative h-1.5 w-full overflow-hidden rounded-full bg-white/25 transition-all group-hover/seek:h-2">
+              {/* Viewer pre-buffered ahead segment */}
+              {!isHost && bufferActive && bufferedPct > progressPct && (
+                <div
+                  style={{ width: `${bufferedPct}%` }}
+                  className="absolute inset-y-0 left-0 rounded-full bg-sky-300/45"
+                />
+              )}
+              {/* Played progress fill */}
+              <div
+                style={{ width: `${progressPct}%` }}
+                className="absolute inset-y-0 left-0 rounded-full bg-gradient-to-r from-indigo-500 to-violet-400"
+              />
+            </div>
+
+            {/* Draggable thumb for host */}
+            {isHost && (
+              <div
+                style={{ left: `${progressPct}%` }}
+                className={`pointer-events-none absolute -translate-x-1/2 rounded-full bg-indigo-400 ring-2 ring-white shadow-lg transition-transform duration-100 ${
+                  isDraggingSeek
+                    ? 'h-4 w-4 scale-110'
+                    : 'h-3.5 w-3.5 group-hover/seek:scale-125'
+                }`}
+              />
+            )}
+          </div>
+
+          <span className="w-12 shrink-0 font-mono text-[11px] text-slate-300 tabular-nums drop-shadow">
+            {formatClock(effectiveDuration)}
+          </span>
+        </div>
+
+        {/* Bottom Row: Transport & Player Controls */}
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5">
+            {/* Play/Pause */}
+            <button
+              type="button"
+              disabled={!isHost}
+              onClick={handleHostPlayPause}
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-white/10 text-white hover:bg-indigo-600 disabled:opacity-45 disabled:hover:bg-white/10 cursor-pointer disabled:cursor-not-allowed transition"
+              title={isHost ? (effectiveIsPlaying ? 'Pause for everyone (Space)' : 'Play for everyone (Space)') : 'Host controls playback'}
+            >
+              {effectiveIsPlaying ? <Pause className="h-4 w-4" /> : <Play className="h-4 w-4" />}
+            </button>
+
+            {/* Host Seek -10s / +10s */}
+            {isHost && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => handleHostSkip(-10)}
+                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-200 hover:bg-white/15 hover:text-white cursor-pointer transition"
+                  title="Back 10 seconds (Left Arrow)"
+                >
+                  <RotateCcw className="h-4 w-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleHostSkip(10)}
+                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-200 hover:bg-white/15 hover:text-white cursor-pointer transition"
+                  title="Forward 10 seconds (Right Arrow)"
+                >
+                  <RotateCw className="h-4 w-4" />
+                </button>
+              </>
+            )}
+
+            {/* Local player volume */}
+            <button
+              type="button"
+              onClick={() => setLocalMuted((m) => !m)}
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-200 hover:bg-white/15 hover:text-white cursor-pointer transition"
+              title={localMuted || speakerMuted ? 'Unmute movie' : 'Mute movie'}
+            >
+              {localMuted || speakerMuted ? (
+                <VolumeX className="h-4 w-4 text-rose-400" />
+              ) : (
+                <Volume2 className="h-4 w-4" />
+              )}
+            </button>
+
+            <input
+              type="range"
+              min={0}
+              max={1}
+              step={0.05}
+              value={localMuted ? 0 : localVolume}
+              onChange={(e) => {
+                const v = Number(e.target.value);
+                setLocalVolume(v);
+                if (v > 0) setLocalMuted(false);
+              }}
+              className="hidden sm:block w-16 h-1.5 accent-indigo-500 cursor-pointer"
+              aria-label="Movie volume"
+            />
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            {/* Speed selector */}
+            <select
+              value={playbackRate}
+              disabled={!isHost}
+              onChange={(e) => handleHostRateChange(Number(e.target.value))}
+              className="rounded-lg border border-white/15 bg-black/55 px-1.5 py-1 text-[11px] font-medium text-slate-100 disabled:opacity-50 cursor-pointer disabled:cursor-not-allowed"
+              aria-label="Playback speed"
+              title={isHost ? 'Playback speed (synced to everyone)' : 'Synced to host speed'}
+            >
+              <option value={0.5}>0.5x</option>
+              <option value={0.75}>0.75x</option>
+              <option value={1}>1x</option>
+              <option value={1.25}>1.25x</option>
+              <option value={1.5}>1.5x</option>
+              <option value={2}>2x</option>
+            </select>
 
           {/* Independent Participant Quality Selector (capped at host's maxQuality ceiling) */}
           {!isHost && onParticipantQualityChange && (
@@ -1732,11 +2135,12 @@ export function WatchPartyPlayer({
           <button
             type="button"
             onClick={() => void toggleFullscreen()}
-            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-300 hover:bg-slate-800 hover:text-white cursor-pointer"
-            title={isFullscreen ? 'Exit fullscreen' : 'Fullscreen'}
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-200 hover:bg-white/15 hover:text-white cursor-pointer transition"
+            title={isFullscreen ? 'Exit fullscreen (F)' : 'Fullscreen (F)'}
           >
             {isFullscreen ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}
           </button>
+          </div>
         </div>
       </div>
     </div>
