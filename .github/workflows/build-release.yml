@@ -1,0 +1,72 @@
+name: Build & Publish Priwatch Installers
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows Installer (Priwatch-Setup.exe)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install dependencies
+        shell: pwsh
+        run: |
+          npm --prefix server install --no-audit --no-fund
+          npm --prefix client install --no-audit --no-fund
+          npm --prefix apps/desktop install --no-audit --no-fund
+
+      - name: Build shared package & web frontend
+        shell: pwsh
+        env:
+          VITE_SERVER_URL: ${{ secrets.VITE_SERVER_URL }}
+          VITE_APP_VERSION: ${{ github.ref_name }}
+          VITE_GITHUB_REPO: ${{ github.repository }}
+        run: |
+          npm run build:shared
+          npm --prefix client run build
+
+      - name: Build Tauri NSIS Windows Installer
+        shell: pwsh
+        env:
+          VITE_SERVER_URL: ${{ secrets.VITE_SERVER_URL }}
+          VITE_APP_VERSION: ${{ github.ref_name }}
+          VITE_GITHUB_REPO: ${{ github.repository }}
+        run: npm --prefix apps/desktop run build
+
+      - name: Rename installer to Priwatch-Setup.exe
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem -Path "apps/desktop/src-tauri/target/release/bundle/nsis" -Filter "*-setup.exe" | Select-Object -First 1
+          if (-not $exe) { throw "NSIS installer was not generated!" }
+          Copy-Item $exe.FullName "Priwatch-Setup.exe"
+          Get-Item "Priwatch-Setup.exe" | Select-Object Name, Length
+
+      - name: Upload Priwatch-Setup.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Priwatch-Setup-exe
+          path: Priwatch-Setup.exe
+
+      - name: Attach Priwatch-Setup.exe to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: Priwatch-Setup.exe
+          generate_release_notes: true

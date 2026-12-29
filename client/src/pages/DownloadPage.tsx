@@ -1,0 +1,194 @@
+import {
+  ArrowLeft,
+  Clock,
+  Download,
+  ExternalLink,
+  Monitor,
+  ShieldCheck,
+  Smartphone,
+} from 'lucide-react';
+import { Link } from 'react-router-dom';
+import { BrandLogo } from '../components/BrandLogo';
+import { RELEASE_CONFIG } from '../lib/releases';
+
+export function DownloadPage() {
+  const { version, windowsDownloadUrl, androidDownloadUrl, releasesPageUrl } = RELEASE_CONFIG;
+
+  return (
+    <div className="min-h-screen bg-[#090d16] text-slate-100 flex flex-col">
+      <div className="pointer-events-none fixed inset-0 overflow-hidden">
+        <div className="absolute -top-36 left-1/2 h-[380px] w-[620px] -translate-x-1/2 rounded-full bg-indigo-600/15 blur-[120px]" />
+      </div>
+
+      {/* Header */}
+      <header className="relative z-10 mx-auto flex w-full max-w-5xl items-center justify-between px-5 py-5">
+        <Link to="/" className="hover:opacity-90 transition">
+          <BrandLogo size="md" />
+        </Link>
+        <Link
+          to="/"
+          className="inline-flex items-center gap-1.5 rounded-xl border border-slate-800 bg-slate-900/75 px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800 hover:text-white transition"
+        >
+          <ArrowLeft className="h-3.5 w-3.5" />
+          <span>Open Web App</span>
+        </Link>
+      </header>
+
+      {/* Main */}
+      <main className="relative z-10 mx-auto flex w-full max-w-4xl flex-1 flex-col items-center px-5 py-8 sm:py-12">
+        <img
+          src="/priwatch-logo.jpg"
+          alt="Priwatch"
+          className="h-24 w-24 sm:h-28 sm:w-28 rounded-3xl object-cover shadow-2xl shadow-indigo-950/60 ring-1 ring-white/10 mb-5"
+        />
+
+        <div className="text-center max-w-xl">
+          <span className="inline-flex items-center gap-2 rounded-full border border-indigo-500/30 bg-indigo-500/10 px-3.5 py-1 text-xs font-medium text-indigo-300">
+            <span>Version {version}</span>
+            <span>&middot;</span>
+            <span>Private &amp; Account-Free</span>
+          </span>
+
+          <h1 className="mt-4 text-3xl sm:text-4xl font-bold tracking-tight text-white">
+            Download Priwatch
+          </h1>
+          <p className="mt-3 text-sm sm:text-base text-slate-400 leading-relaxed">
+            Install Priwatch on your Windows PC or Android phone to create private password-protected movie watch parties, stream local movies live, and talk in real time.
+          </p>
+        </div>
+
+        {/* Download Cards */}
+        <div className="mt-9 grid w-full grid-cols-1 gap-5 sm:grid-cols-2">
+          {/* Windows (.exe) */}
+          <div className="flex flex-col justify-between rounded-3xl border border-indigo-500/35 bg-gradient-to-b from-indigo-500/10 to-[#111827] p-6 sm:p-7 shadow-xl">
+            <div>
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-gradient-to-br from-indigo-500 to-violet-600 text-white shadow-lg shadow-indigo-500/25">
+                  <Monitor className="h-6 w-6" />
+                </div>
+                <span className="rounded-lg border border-slate-700/80 bg-slate-900/70 px-2.5 py-1 font-mono text-[11px] text-slate-300">
+                  v{version} &middot; .exe
+                </span>
+              </div>
+
+              <h2 className="mt-5 text-xl font-bold text-white">Windows Desktop</h2>
+              <p className="mt-1.5 text-sm text-slate-400">
+                Windows 10 &amp; Windows 11 (64-bit). Setup wizard, shortcuts, local file movie streaming, and screen sharing with system audio.
+              </p>
+            </div>
+
+            <div className="mt-6">
+              {windowsDownloadUrl ? (
+                <a
+                  href={windowsDownloadUrl}
+                  rel="noopener noreferrer"
+                  className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-indigo-600 to-violet-600 px-5 py-3.5 text-sm font-semibold text-white shadow-lg shadow-indigo-600/25 hover:from-indigo-500 hover:to-violet-500 transition"
+                >
+                  <Download className="h-4 w-4" />
+                  <span>Download for Windows (.exe)</span>
+                </a>
+              ) : (
+                <div className="inline-flex w-full items-center justify-center gap-2 rounded-xl border border-slate-700/80 bg-slate-900/80 px-4 py-3.5 text-xs font-medium text-slate-400 text-center">
+                  <Clock className="h-4 w-4 text-amber-400 shrink-0" />
+                  <span>Windows installer not yet published on GitHub Releases</span>
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Android (.apk) */}
+          <div className="flex flex-col justify-between rounded-3xl border border-slate-700/80 bg-[#111827]/95 p-6 sm:p-7 shadow-xl">
+            <div>
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-slate-800 border border-slate-700 text-emerald-400">
+                  <Smartphone className="h-6 w-6" />
+                </div>
+                <span className="rounded-lg border border-slate-700/80 bg-slate-900/70 px-2.5 py-1 font-mono text-[11px] text-slate-300">
+                  v{version} &middot; .apk
+                </span>
+              </div>
+
+              <h2 className="mt-5 text-xl font-bold text-white">Android Mobile</h2>
+              <p className="mt-1.5 text-sm text-slate-400">
+                Android 10 and newer. Direct install APK with portrait &amp; landscape movie player, mic/camera controls, and touch-friendly UI.
+              </p>
+            </div>
+
+            <div className="mt-6">
+              {androidDownloadUrl ? (
+                <a
+                  href={androidDownloadUrl}
+                  rel="noopener noreferrer"
+                  className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-600 px-5 py-3.5 text-sm font-semibold text-white shadow-lg shadow-emerald-950/40 hover:bg-emerald-500 transition"
+                >
+                  <Download className="h-4 w-4" />
+                  <span>Download for Android (.apk)</span>
+                </a>
+              ) : (
+                <div className="inline-flex w-full items-center justify-center gap-2 rounded-xl border border-slate-700/80 bg-slate-900/80 px-4 py-3.5 text-xs font-medium text-slate-400 text-center">
+                  <Clock className="h-4 w-4 text-amber-400 shrink-0" />
+                  <span>Android APK not yet published on GitHub Releases</span>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {releasesPageUrl && (
+          <a
+            href={releasesPageUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="mt-5 inline-flex items-center gap-1.5 text-xs font-medium text-indigo-400 hover:text-indigo-300 transition"
+          >
+            <span>View release notes &amp; all versions on GitHub Releases</span>
+            <ExternalLink className="h-3.5 w-3.5" />
+          </a>
+        )}
+
+        {/* Installation Instructions */}
+        <section className="mt-10 grid w-full grid-cols-1 gap-5 sm:grid-cols-2">
+          <div className="rounded-2xl border border-slate-800 bg-[#0e1422] p-5">
+            <h3 className="text-sm font-semibold text-white">Windows Installation</h3>
+            <ol className="mt-3 list-decimal list-inside space-y-2 text-xs text-slate-400 leading-relaxed">
+              <li>Download <code className="text-slate-200">Priwatch-Setup.exe</code> above.</li>
+              <li>Double-click the installer to launch the setup wizard.</li>
+              <li>
+                If Windows SmartScreen warns about an unverified publisher, click{' '}
+                <strong className="text-slate-200">More info → Run anyway</strong>.
+              </li>
+              <li>Launch <strong className="text-slate-200">Priwatch</strong> from your Desktop or Start Menu shortcut.</li>
+            </ol>
+          </div>
+
+          <div className="rounded-2xl border border-slate-800 bg-[#0e1422] p-5">
+            <h3 className="text-sm font-semibold text-white">Android Installation</h3>
+            <ol className="mt-3 list-decimal list-inside space-y-2 text-xs text-slate-400 leading-relaxed">
+              <li>Download <code className="text-slate-200">Priwatch.apk</code> on your Android phone.</li>
+              <li>Open the downloaded file from your Notifications or Files app.</li>
+              <li>
+                If prompted, allow <strong className="text-slate-200">Install unknown apps</strong> for your browser/Files app.
+              </li>
+              <li>Tap <strong className="text-slate-200">Install</strong>, open Priwatch, and allow Camera &amp; Microphone when joining a room.</li>
+            </ol>
+          </div>
+        </section>
+
+        <div className="mt-8 flex w-full items-start gap-2.5 rounded-2xl border border-emerald-500/20 bg-emerald-500/10 px-4 py-3 text-xs text-emerald-200">
+          <ShieldCheck className="h-4 w-4 shrink-0 text-emerald-400 mt-0.5" />
+          <span>
+            No login, account registration, or meeting history. Official installers are hosted exclusively on GitHub Releases &mdash; or you can{' '}
+            <Link to="/" className="underline font-medium hover:text-white">
+              join directly in your browser
+            </Link>
+            .
+          </span>
+        </div>
+
+        <p className="mt-6 text-center text-xs text-slate-500">
+          Built by <span className="font-medium text-indigo-300">Assees Ahamed A</span>
+        </p>
+      </main>
+    </div>
+  );
+}

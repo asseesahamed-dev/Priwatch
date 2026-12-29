@@ -1,0 +1,42 @@
+# Render Blueprint for PrivateRoom Backend (Node.js + Socket.IO + LiveKit Cloud token issuer)
+# Uses the root Dockerfile so @privateroom/shared compiles cleanly.
+services:
+  - type: web
+    name: privateroom-backend
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    plan: free
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: "4000"
+      - key: SERVE_STATIC
+        value: "false"
+      - key: ROOM_TTL_SECONDS
+        value: "21600"
+      - key: HOST_RECONNECT_GRACE_SECONDS
+        value: "300"
+      - key: PARTICIPANT_RECONNECT_GRACE_SECONDS
+        value: "180"
+      - key: EMPTY_ROOM_GRACE_SECONDS
+        value: "120"
+      - key: CLIENT_ORIGINS
+        sync: false
+      - key: LIVEKIT_URL
+        sync: false
+      - key: LIVEKIT_API_KEY
+        sync: false
+      - key: LIVEKIT_API_SECRET
+        sync: false
+      - key: TURN_URLS
+        sync: false
+      - key: TURN_USERNAME
+        sync: false
+      - key: TURN_CREDENTIAL
+        sync: false
+      - key: REDIS_URL
+        sync: false

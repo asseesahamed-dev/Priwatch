@@ -1,0 +1,21 @@
+{
+  "name": "privateroom",
+  "version": "1.0.0",
+  "private": true,
+  "author": "Assees Ahamed A",
+  "description": "Priwatch — zero-account, privacy-first movie watch party and real-time video conferencing",
+  "scripts": {
+    "install:all": "npm --prefix server install && npm --prefix client install",
+    "build:shared": "npm --prefix server exec tsc -- -p ../../packages/shared/tsconfig.json && node packages/shared/sync.mjs",
+    "test:shared": "node --test packages/shared/tests/*.test.mjs",
+    "dev:server": "npm --prefix server run dev",
+    "dev:client": "npm --prefix client run dev",
+    "dev:client:https": "npm --prefix client run dev:https",
+    "build:server": "npm --prefix server run build",
+    "build:client": "npm --prefix client run build",
+    "build": "npm run build:shared && npm --prefix server run build && npm --prefix client run build",
+    "desktop:dev": "npm --prefix apps/desktop run dev",
+    "desktop:build": "npm --prefix apps/desktop run build",
+    "start": "npm --prefix server start"
+  }
+}

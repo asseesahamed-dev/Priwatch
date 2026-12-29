@@ -1,0 +1,1170 @@
+import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
+import { computeSyncAction, formatClock } from '@privateroom/shared';
+import {
+  AlertTriangle,
+  Film,
+  FolderOpen,
+  Link2,
+  Loader2,
+  Maximize2,
+  Minimize2,
+  Pause,
+  Play,
+  Radio,
+  RotateCcw,
+  RotateCw,
+  ShieldCheck,
+  Volume2,
+  VolumeX,
+  X,
+} from 'lucide-react';
+import { formatResolutionLabel } from '../lib/webrtcQuality';
+import type { SyncStatus, WatchPartyState } from '../types';
+
+type CapturableVideoElement = HTMLVideoElement & {
+  captureStream?: () => MediaStream;
+  mozCaptureStream?: () => MediaStream;
+};
+
+interface WatchPartyPlayerProps {
+  watchParty: WatchPartyState | null;
+  remoteMovieStream: MediaStream | null;
+  clockOffsetMs: number;
+  isHost: boolean;
+  speakerMuted: boolean;
+  onSetSource: (payload: {
+    sourceType: 'url' | 'local';
+    url?: string;
+    title: string;
+    fileSize?: number;
+    durationSec?: number;
+  }) => void;
+  onControl: (payload: {
+    action: 'play' | 'pause' | 'seek' | 'rate' | 'heartbeat';
+    currentTime: number;
+    durationSec?: number;
+    playbackRate: number;
+    isPlaying: boolean;
+  }) => void;
+  onPublishMovieStream: (stream: MediaStream) => Promise<void>;
+  onStopMovieStream: () => void;
+  onStop: () => void;
+  onReportSyncStatus: (status: SyncStatus, driftMs: number) => void;
+  onSwitchToScreenShare?: () => void;
+}
+
+export function WatchPartyPlayer({
+  watchParty,
+  remoteMovieStream,
+  clockOffsetMs,
+  isHost,
+  speakerMuted,
+  onSetSource,
+  onControl,
+  onPublishMovieStream,
+  onStopMovieStream,
+  onStop,
+  onReportSyncStatus,
+  onSwitchToScreenShare,
+}: WatchPartyPlayerProps) {
+  const videoRef = useRef<CapturableVideoElement | null>(null);
+  const remoteAudioRef = useRef<HTMLAudioElement | null>(null);
+  const stageRef = useRef<HTMLDivElement | null>(null);
+  const localObjectUrlRef = useRef<string | null>(null);
+  const capturedStreamRef = useRef<MediaStream | null>(null);
+  const attachedMovieVideoSigRef = useRef<string>('');
+  const attachedMovieAudioSigRef = useRef<string>('');
+  const isSeekingRef = useRef(false);
+  const lastReportedRef = useRef<{ status: SyncStatus; at: number }>({ status: 'synced', at: 0 });
+
+  const [urlInput, setUrlInput] = useState('');
+  const [titleInput, setTitleInput] = useState('');
+  const [localFileUrl, setLocalFileUrl] = useState<string | null>(null);
+  const [showPicker, setShowPicker] = useState(false);
+
+  const [currentTime, setCurrentTime] = useState(0);
+  const [duration, setDuration] = useState(0);
+  const [isPlayingLocal, setIsPlayingLocal] = useState(false);
+  const [localVolume, setLocalVolume] = useState(1);
+  const [localMuted, setLocalMuted] = useState(false);
+  const [playbackRate, setPlaybackRate] = useState(1);
+  const [isBuffering, setIsBuffering] = useState(false);
+  const [hasFirstFrame, setHasFirstFrame] = useState(false);
+  const [isStreamingLive, setIsStreamingLive] = useState(false);
+  const [streamHasAudio, setStreamHasAudio] = useState(false);
+  const [needsTapToPlay, setNeedsTapToPlay] = useState(false);
+  const [needsEnableAudio, setNeedsEnableAudio] = useState(false);
+  const [videoError, setVideoError] = useState<string | null>(null);
+  const [resolutionLabel, setResolutionLabel] = useState<string | null>(null);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [syncBadge, setSyncBadge] = useState<{ status: SyncStatus; driftMs: number }>({
+    status: 'synced',
+    driftMs: 0,
+  });
+
+  const isHostLocalStream = Boolean(watchParty?.active && watchParty.sourceType === 'local' && isHost);
+  const isViewerLiveStream = Boolean(watchParty?.active && watchParty.sourceType === 'local' && !isHost);
+  const isUrlMode = Boolean(watchParty?.active && watchParty.sourceType === 'url');
+
+  // Cleanup object URLs & captured streams on unmount
+  useEffect(() => {
+    return () => {
+      if (localObjectUrlRef.current) {
+        URL.revokeObjectURL(localObjectUrlRef.current);
+        localObjectUrlRef.current = null;
+      }
+      capturedStreamRef.current = null;
+    };
+  }, []);
+
+  // Reset local preview when Watch Party stops or changes away from local file
+  useEffect(() => {
+    if (!watchParty?.active || watchParty.sourceType !== 'local') {
+      setLocalFileUrl(null);
+      setIsStreamingLive(false);
+      setStreamHasAudio(false);
+      capturedStreamRef.current = null;
+      if (localObjectUrlRef.current) {
+        URL.revokeObjectURL(localObjectUrlRef.current);
+        localObjectUrlRef.current = null;
+      }
+    }
+    setVideoError(null);
+    setNeedsTapToPlay(false);
+    setNeedsEnableAudio(false);
+    setResolutionLabel(null);
+    setHasFirstFrame(false);
+    setIsBuffering(false);
+    attachedMovieVideoSigRef.current = '';
+    attachedMovieAudioSigRef.current = '';
+    if (watchParty?.active) {
+      setShowPicker(false);
+    }
+  }, [watchParty?.active, watchParty?.sourceType, watchParty?.title, watchParty?.url]);
+
+  // Keep screen awake on Windows & Android during long (up to 5-hour) movies
+  useEffect(() => {
+    if (!watchParty?.active || !watchParty.isPlaying) return;
+    let wakeLock: { release: () => Promise<void> } | null = null;
+    let cancelled = false;
+
+    const acquire = async () => {
+      try {
+        const nav = navigator as Navigator & {
+          wakeLock?: { request: (type: 'screen') => Promise<{ release: () => Promise<void> }> };
+        };
+        if (nav.wakeLock && !document.hidden) {
+          const lock = await nav.wakeLock.request('screen');
+          if (cancelled) {
+            void lock.release().catch(() => {});
+          } else {
+            wakeLock = lock;
+          }
+        }
+      } catch {
+        // Wake Lock may be unsupported or blocked by battery saver
+      }
+    };
+
+    void acquire();
+    const onVis = () => {
+      if (!document.hidden && !cancelled) void acquire();
+    };
+    document.addEventListener('visibilitychange', onVis);
+
+    return () => {
+      cancelled = true;
+      document.removeEventListener('visibilitychange', onVis);
+      if (wakeLock) void wakeLock.release().catch(() => {});
+    };
+  }, [watchParty?.active, watchParty?.isPlaying]);
+
+  const reportSync = (status: SyncStatus, driftMs: number, force = false) => {
+    setSyncBadge({ status, driftMs });
+    const now = Date.now();
+    const prev = lastReportedRef.current;
+    if (force || prev.status !== status || now - prev.at > 4000) {
+      lastReportedRef.current = { status, at: now };
+      onReportSyncStatus(status, driftMs);
+    }
+  };
+
+  // Capture the host's local <video> element into a real WebRTC MediaStream
+  const captureAndPublishHostVideo = async (el: CapturableVideoElement) => {
+    const captureFn = el.captureStream || el.mozCaptureStream;
+    if (typeof captureFn !== 'function') {
+      setVideoError(
+        'This browser does not support video captureStream(). Open Priwatch in Google Chrome, Microsoft Edge, or Firefox — or switch to Live Screen Share.'
+      );
+      return;
+    }
+
+    try {
+      const captured = captureFn.call(el);
+      const videoTracks = captured.getVideoTracks();
+      const audioTracks = captured.getAudioTracks();
+
+      if (videoTracks.length === 0) {
+        // Wait for first decoded frame before publishing
+        return;
+      }
+
+      const prev = capturedStreamRef.current;
+      const needsPublish =
+        !prev ||
+        prev.id !== captured.id ||
+        prev.getAudioTracks().length !== audioTracks.length ||
+        prev.getVideoTracks().length !== videoTracks.length;
+
+      if (needsPublish) {
+        capturedStreamRef.current = captured;
+        setStreamHasAudio(audioTracks.length > 0);
+        setIsStreamingLive(true);
+
+        console.log('[PrivateRoom:HostAudio] Captured host movie stream', {
+          movieAudioTrackCount: audioTracks.length,
+          videoTrackCount: videoTracks.length,
+          audioReadyState: audioTracks[0]?.readyState || 'none',
+          audioEnabled: audioTracks[0]?.enabled ?? false,
+          audioMuted: audioTracks[0]?.muted ?? null,
+          streamId: captured.id,
+        });
+
+        // Listen for delayed audio track arrival on Chromium captureStream()
+        captured.onaddtrack = () => {
+          void captureAndPublishHostVideo(el);
+        };
+
+        await onPublishMovieStream(captured);
+      }
+    } catch (err) {
+      console.warn('[movie-stream] captureStream failed:', err);
+      setVideoError(
+        'Unable to capture this movie stream directly (it may be protected or use an unsupported codec). Try an H.264/AAC .mp4 file or switch to Live Screen Share.'
+      );
+    }
+  };
+
+  // Attach incoming WebRTC remote movie VIDEO to <video muted> (never blocked by audio autoplay!)
+  // and attach remote movie AUDIO to a dedicated <audio> element (zero duplicate playback!)
+  useEffect(() => {
+    if (!isViewerLiveStream) return;
+    const videoEl = videoRef.current;
+    const audioEl = remoteAudioRef.current;
+    if (!videoEl) return;
+
+    const liveVideoTracks = remoteMovieStream
+      ? remoteMovieStream.getVideoTracks().filter((t) => t.readyState !== 'ended')
+      : [];
+    const liveAudioTracks = remoteMovieStream
+      ? remoteMovieStream.getAudioTracks().filter((t) => t.readyState !== 'ended')
+      : [];
+
+    const videoSig = liveVideoTracks.map((t) => t.id).sort().join(',');
+    const audioSig = liveAudioTracks.map((t) => t.id).sort().join(',');
+
+    setStreamHasAudio(liveAudioTracks.length > 0);
+
+    // 1. Attach VIDEO track(s) to muted <video> element (keep working video pipeline untouched)
+    if (videoSig) {
+      if (attachedMovieVideoSigRef.current !== videoSig) {
+        attachedMovieVideoSigRef.current = videoSig;
+        videoEl.muted = true; // Audio plays exclusively via dedicated <audio> element below
+        videoEl.srcObject = new MediaStream(liveVideoTracks);
+        void videoEl
+          .play()
+          .then(() => {
+            setNeedsTapToPlay(false);
+            setIsBuffering(false);
+            if (videoEl.videoWidth > 0) setHasFirstFrame(true);
+            reportSync('synced', 0, true);
+          })
+          .catch(() => {
+            setNeedsTapToPlay(true);
+          });
+      } else if (videoEl.paused && watchParty?.isPlaying) {
+        void videoEl.play().catch(() => {});
+      }
+    } else if (!hasFirstFrame) {
+      attachedMovieVideoSigRef.current = '';
+      setIsBuffering(true);
+      reportSync('buffering', 0, true);
+    }
+
+    // 2. Attach AUDIO track(s) to dedicated <audio> element with muted=false, volume=1 (unless user muted)
+    if (audioEl) {
+      if (audioSig) {
+        if (attachedMovieAudioSigRef.current !== audioSig) {
+          attachedMovieAudioSigRef.current = audioSig;
+          audioEl.srcObject = new MediaStream(liveAudioTracks);
+          audioEl.muted = speakerMuted || localMuted;
+          audioEl.volume = localVolume;
+
+          console.log('[PrivateRoom:ViewerAudio] Attached remote movie audio to <audio> element', {
+            audioTrackCount: liveAudioTracks.length,
+            audioTrackId: liveAudioTracks[0].id,
+            readyState: liveAudioTracks[0].readyState,
+            enabled: liveAudioTracks[0].enabled,
+            elementMuted: audioEl.muted,
+            elementVolume: audioEl.volume,
+          });
+
+          if (!audioEl.muted) {
+            void audioEl
+              .play()
+              .then(() => {
+                setNeedsEnableAudio(false);
+                console.log('[PrivateRoom:ViewerAudio] Remote movie audio playback started cleanly');
+              })
+              .catch((err) => {
+                setNeedsEnableAudio(true);
+                console.warn('[PrivateRoom:ViewerAudio] Autoplay blocked for remote movie audio', {
+                  name: (err as DOMException)?.name,
+                  message: (err as DOMException)?.message,
+                });
+              });
+          }
+        }
+      } else {
+        attachedMovieAudioSigRef.current = '';
+        if (audioEl.srcObject) {
+          audioEl.srcObject = null;
+        }
+        setNeedsEnableAudio(false);
+      }
+    }
+  }, [isViewerLiveStream, remoteMovieStream, watchParty?.isPlaying, hasFirstFrame]);
+
+  // Keep dedicated remote <audio> element & host <video> volume/mute synced without resetting srcObject
+  useEffect(() => {
+    const videoEl = videoRef.current;
+    const audioEl = remoteAudioRef.current;
+
+    if (isViewerLiveStream) {
+      // Strictly keep viewer <video> muted so movie audio NEVER duplicates
+      if (videoEl) videoEl.muted = true;
+      if (audioEl) {
+        audioEl.muted = speakerMuted || localMuted;
+        audioEl.volume = localVolume;
+        if (!audioEl.muted && audioEl.srcObject && audioEl.paused) {
+          void audioEl
+            .play()
+            .then(() => {
+              setNeedsEnableAudio(false);
+              console.log('[PrivateRoom:ViewerAudio] Remote movie audio resumed after unmute');
+            })
+            .catch((err) => {
+              setNeedsEnableAudio(true);
+              console.warn('[PrivateRoom:ViewerAudio] Unable to resume remote movie audio', {
+                name: (err as DOMException)?.name,
+                message: (err as DOMException)?.message,
+              });
+            });
+        }
+      }
+    } else if (videoEl) {
+      videoEl.muted = speakerMuted || localMuted;
+      videoEl.volume = localVolume;
+    }
+  }, [speakerMuted, localMuted, localVolume, localFileUrl, isViewerLiveStream]);
+
+  // Self-healing buffering watchdog for live WebRTC streams:
+  // Chromium sometimes skips firing `onPlaying` after a brief live packet hiccup.
+  useEffect(() => {
+    if (!isViewerLiveStream || !isBuffering) return;
+    const watchdog = window.setInterval(() => {
+      const el = videoRef.current;
+      if (!el) return;
+      if (el.readyState >= 2 && el.videoWidth > 0 && !el.paused) {
+        setHasFirstFrame(true);
+        setIsBuffering(false);
+        reportSync('synced', 0, true);
+      } else if (el.srcObject && el.paused && watchParty?.isPlaying) {
+        void el.play().catch(() => {});
+      }
+    }, 1200);
+    return () => window.clearInterval(watchdog);
+  }, [isViewerLiveStream, isBuffering, watchParty?.isPlaying]);
+
+  // Sync URL-mode playback for participants (host drives via Socket.IO)
+  useEffect(() => {
+    if (isHost || !isUrlMode) return;
+    const el = videoRef.current;
+    if (!el || !watchParty) return;
+
+    if (watchParty.isPlaying && el.paused) {
+      void el.play().catch(() => setNeedsTapToPlay(true));
+    } else if (!watchParty.isPlaying && !el.paused) {
+      el.pause();
+    }
+
+    const action = computeSyncAction(watchParty, el.currentTime, Date.now(), clockOffsetMs);
+    if (action.type === 'seek' && !isSeekingRef.current) {
+      try {
+        el.currentTime = action.targetTime;
+        el.playbackRate = action.playbackRate;
+        setPlaybackRate(action.playbackRate);
+        reportSync('adjusting', action.driftMs, true);
+      } catch {
+        // Metadata not ready yet
+      }
+    } else if (action.type === 'nudge') {
+      if (Math.abs(el.playbackRate - action.playbackRate) > 0.005) {
+        el.playbackRate = action.playbackRate;
+      }
+      reportSync('adjusting', action.driftMs);
+    } else {
+      if (Math.abs(el.playbackRate - watchParty.playbackRate) > 0.005) {
+        el.playbackRate = watchParty.playbackRate;
+        setPlaybackRate(watchParty.playbackRate);
+      }
+      if (!isBuffering) {
+        reportSync('synced', action.driftMs);
+      }
+    }
+  }, [
+    isHost,
+    isUrlMode,
+    watchParty?.isPlaying,
+    watchParty?.currentTime,
+    watchParty?.playbackRate,
+    watchParty?.updatedAt,
+    clockOffsetMs,
+    isBuffering,
+  ]);
+
+  // Keep viewer timeline bar smoothly synced with the host during live WebRTC movie streaming
+  useEffect(() => {
+    if (!isViewerLiveStream || !watchParty) return;
+    setPlaybackRate(watchParty.playbackRate);
+    if (watchParty.durationSec && watchParty.durationSec > 0) {
+      setDuration(watchParty.durationSec);
+    }
+    const tick = () => {
+      const nowServer = Date.now() + clockOffsetMs;
+      const elapsed = watchParty.isPlaying
+        ? Math.max(0, (nowServer - watchParty.updatedAt) / 1000) * watchParty.playbackRate
+        : 0;
+      const estimated = watchParty.currentTime + elapsed;
+      const capped =
+        watchParty.durationSec && watchParty.durationSec > 0
+          ? Math.min(watchParty.durationSec, estimated)
+          : estimated;
+      setCurrentTime(capped);
+    };
+    tick();
+    const timer = window.setInterval(tick, 500);
+    return () => window.clearInterval(timer);
+  }, [
+    isViewerLiveStream,
+    watchParty?.currentTime,
+    watchParty?.durationSec,
+    watchParty?.isPlaying,
+    watchParty?.playbackRate,
+    watchParty?.updatedAt,
+    clockOffsetMs,
+  ]);
+
+  // Periodic host heartbeat so participants' timeline & sync state stay accurate
+  useEffect(() => {
+    if (!isHost || !watchParty?.active) return;
+    const timer = window.setInterval(() => {
+      const el = videoRef.current;
+      if (!el || el.paused) return;
+      onControl({
+        action: 'heartbeat',
+        currentTime: el.currentTime,
+        durationSec: Number.isFinite(el.duration) && el.duration > 0 ? el.duration : undefined,
+        playbackRate: el.playbackRate,
+        isPlaying: true,
+      });
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [isHost, watchParty?.active, onControl]);
+
+  // Track fullscreen changes
+  useEffect(() => {
+    const onFs = () => setIsFullscreen(Boolean(document.fullscreenElement));
+    document.addEventListener('fullscreenchange', onFs);
+    return () => document.removeEventListener('fullscreenchange', onFs);
+  }, []);
+
+  const updateResolution = () => {
+    const el = videoRef.current;
+    if (!el || !el.videoHeight) return;
+    setResolutionLabel(formatResolutionLabel(el.videoHeight));
+  };
+
+  const handleLoadUrl = (e: FormEvent) => {
+    e.preventDefault();
+    const cleaned = urlInput.trim();
+    if (!cleaned) return;
+    onStopMovieStream();
+    setVideoError(null);
+    onSetSource({
+      sourceType: 'url',
+      url: cleaned,
+      title: titleInput.trim() || cleaned.split('/').pop()?.split('?')[0] || 'Shared Video',
+    });
+    setShowPicker(false);
+  };
+
+  const handleHostSelectLocalFile = (e: ChangeEvent<HTMLInputElement>) => {
+    if (!isHost) return;
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    onStopMovieStream();
+    if (localObjectUrlRef.current) {
+      URL.revokeObjectURL(localObjectUrlRef.current);
+    }
+    const objUrl = URL.createObjectURL(file);
+    localObjectUrlRef.current = objUrl;
+    setLocalFileUrl(objUrl);
+    setVideoError(null);
+    setIsStreamingLive(false);
+    setStreamHasAudio(false);
+
+    onSetSource({
+      sourceType: 'local',
+      title: file.name,
+      fileSize: file.size,
+    });
+    setShowPicker(false);
+    e.target.value = '';
+  };
+
+  const handleHostPlayPause = () => {
+    const el = videoRef.current;
+    if (!el || !isHost) return;
+    if (el.paused) {
+      void el
+        .play()
+        .then(() => {
+          if (isHostLocalStream) void captureAndPublishHostVideo(el);
+        })
+        .catch(() => {});
+      onControl({
+        action: 'play',
+        currentTime: el.currentTime,
+        durationSec: Number.isFinite(el.duration) && el.duration > 0 ? el.duration : undefined,
+        playbackRate: el.playbackRate,
+        isPlaying: true,
+      });
+    } else {
+      el.pause();
+      onControl({
+        action: 'pause',
+        currentTime: el.currentTime,
+        durationSec: Number.isFinite(el.duration) && el.duration > 0 ? el.duration : undefined,
+        playbackRate: el.playbackRate,
+        isPlaying: false,
+      });
+    }
+  };
+
+  const handleHostSeekCommit = (newTime: number) => {
+    const el = videoRef.current;
+    if (!el || !isHost) return;
+    const clamped = Math.max(0, duration > 0 ? Math.min(duration, newTime) : newTime);
+    el.currentTime = clamped;
+    setCurrentTime(clamped);
+    isSeekingRef.current = false;
+    onControl({
+      action: 'seek',
+      currentTime: clamped,
+      durationSec: Number.isFinite(el.duration) && el.duration > 0 ? el.duration : undefined,
+      playbackRate: el.playbackRate,
+      isPlaying: !el.paused,
+    });
+  };
+
+  const handleHostSkip = (deltaSec: number) => {
+    const el = videoRef.current;
+    if (!el || !isHost) return;
+    handleHostSeekCommit(el.currentTime + deltaSec);
+  };
+
+  const handleHostRateChange = (rate: number) => {
+    const el = videoRef.current;
+    if (!el || !isHost) return;
+    el.playbackRate = rate;
+    setPlaybackRate(rate);
+    onControl({
+      action: 'rate',
+      currentTime: el.currentTime,
+      durationSec: Number.isFinite(el.duration) && el.duration > 0 ? el.duration : undefined,
+      playbackRate: rate,
+      isPlaying: !el.paused,
+    });
+  };
+
+  const toggleFullscreen = async () => {
+    try {
+      if (!document.fullscreenElement && stageRef.current?.requestFullscreen) {
+        await stageRef.current.requestFullscreen();
+      } else if (document.fullscreenElement && document.exitFullscreen) {
+        await document.exitFullscreen();
+      }
+    } catch {
+      // Fullscreen API may be restricted on some mobile browsers
+    }
+  };
+
+  // Initial state: No active movie selected yet (OR host clicked "Source")
+  if (!watchParty?.active || (isHost && showPicker)) {
+    return (
+      <div className="flex h-full w-full flex-col items-center justify-center rounded-2xl border border-indigo-500/25 bg-[#0b1120] p-5 sm:p-8 text-slate-100 overflow-y-auto">
+        <div className="w-full max-w-lg">
+          <div className="flex items-center justify-between gap-2 mb-5">
+            <div className="flex items-center gap-3">
+              <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-indigo-500/15 border border-indigo-500/30 text-indigo-300">
+                <Film className="h-5 w-5" />
+              </div>
+              <div>
+                <h2 className="text-lg font-semibold text-white">Watch Party</h2>
+                <p className="text-xs text-slate-400">
+                  {isHost
+                    ? 'Only you need the movie file — it streams live to everyone via WebRTC.'
+                    : 'Waiting for the host to start the movie.'}
+                </p>
+              </div>
+            </div>
+            {watchParty?.active && isHost && showPicker && (
+              <button
+                type="button"
+                onClick={() => setShowPicker(false)}
+                className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-400 hover:bg-slate-800 hover:text-white cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            )}
+          </div>
+
+          {isHost ? (
+            <div className="space-y-4">
+              {/* Primary Option: Host local movie streamed live via WebRTC */}
+              <div className="rounded-2xl border border-emerald-500/35 bg-[#111827] p-5">
+                <div className="flex items-center gap-2 text-sm font-semibold text-white mb-1.5">
+                  <FolderOpen className="h-4 w-4 text-emerald-400" />
+                  <span>Stream a Local Movie from Your Device</span>
+                </div>
+                <p className="text-xs text-slate-400 mb-3.5 leading-relaxed">
+                  Select a movie on your computer. It plays directly here and streams video + audio live to every participant via WebRTC &mdash; <strong className="text-slate-200">friends never need the file</strong> and nothing is uploaded to cloud storage.
+                </p>
+                <label className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-3 text-sm font-semibold text-white hover:bg-emerald-500 transition cursor-pointer shadow-lg shadow-emerald-950/40">
+                  <FolderOpen className="h-4 w-4" />
+                  <span>Choose Local File</span>
+                  <input
+                    type="file"
+                    accept="video/*"
+                    onChange={handleHostSelectLocalFile}
+                    className="hidden"
+                  />
+                </label>
+              </div>
+
+              {/* Optional Secondary Option: Direct compatible URL */}
+              <form
+                onSubmit={handleLoadUrl}
+                className="rounded-2xl border border-slate-800 bg-[#111827] p-4 space-y-3"
+              >
+                <div className="flex items-center gap-2 text-sm font-medium text-white">
+                  <Link2 className="h-4 w-4 text-indigo-400" />
+                  <span>Or Load a Direct Video URL</span>
+                </div>
+                <input
+                  type="url"
+                  required
+                  value={urlInput}
+                  onChange={(e) => setUrlInput(e.target.value)}
+                  placeholder="https://example.com/movie.mp4 (or .webm)"
+                  className="w-full rounded-xl border border-slate-700 bg-[#090d16] px-3.5 py-2.5 text-sm text-white placeholder-slate-500 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/30"
+                />
+                <input
+                  type="text"
+                  value={titleInput}
+                  onChange={(e) => setTitleInput(e.target.value)}
+                  placeholder="Optional title (e.g. Movie Night)"
+                  className="w-full rounded-xl border border-slate-700 bg-[#090d16] px-3.5 py-2 text-xs text-white placeholder-slate-500 focus:border-indigo-500 focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  className="w-full rounded-xl bg-gradient-to-r from-indigo-600 to-violet-600 px-4 py-2.5 text-sm font-semibold text-white hover:from-indigo-500 hover:to-violet-500 transition cursor-pointer"
+                >
+                  Load URL for Everyone
+                </button>
+              </form>
+
+              <div className="flex items-start gap-2 rounded-xl bg-slate-900/70 border border-slate-800 px-3.5 py-2.5 text-[11px] text-slate-400">
+                <ShieldCheck className="h-4 w-4 shrink-0 text-indigo-400 mt-0.5" />
+                <span>
+                  Direct browser capture works best with H.264/AAC <code className="text-slate-300">.mp4</code> or <code className="text-slate-300">.webm</code> files in Chrome/Edge. Does not bypass DRM or streaming-service restrictions.
+                  {onSwitchToScreenShare && (
+                    <>
+                      {' '}Want to share a browser tab instead?{' '}
+                      <button
+                        type="button"
+                        onClick={onSwitchToScreenShare}
+                        className="text-indigo-300 underline hover:text-indigo-200 cursor-pointer"
+                      >
+                        Switch to Live Screen Share
+                      </button>
+                      .
+                    </>
+                  )}
+                </span>
+              </div>
+            </div>
+          ) : (
+            /* Participant Waiting State — NO file picker ever shown! */
+            <div className="rounded-2xl border border-slate-800 bg-[#111827] px-6 py-10 text-center">
+              <Loader2 className="mx-auto h-7 w-7 animate-spin text-indigo-400 mb-3" />
+              <p className="text-base font-medium text-white">Waiting for the host to select a movie</p>
+              <p className="mt-1.5 text-xs text-slate-400 leading-relaxed">
+                You do not need any movie file on your device. As soon as the host starts playback, the video and audio will stream here automatically.
+              </p>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  const hasRemoteMovieTracks = Boolean(
+    isViewerLiveStream && remoteMovieStream && remoteMovieStream.getTracks().length > 0
+  );
+  const effectiveIsPlaying = isViewerLiveStream ? Boolean(watchParty.isPlaying) : isPlayingLocal;
+
+  const badgeLabel = isHost
+    ? isHostLocalStream
+      ? isStreamingLive
+        ? 'Streaming Live'
+        : 'Press Play to Stream'
+      : 'Host Control'
+    : syncBadge.status === 'buffering' || (isViewerLiveStream && !hasRemoteMovieTracks && !hasFirstFrame)
+    ? 'Buffering…'
+    : syncBadge.status === 'adjusting'
+    ? `Syncing (${syncBadge.driftMs > 0 ? '+' : ''}${Math.round(syncBadge.driftMs)}ms)`
+    : isViewerLiveStream
+    ? watchParty.isPlaying
+      ? 'Live · In Sync'
+      : 'Paused by Host'
+    : 'In Sync';
+
+  const badgeColor =
+    isHost && isStreamingLive
+      ? 'bg-emerald-500/20 text-emerald-200 border-emerald-500/35'
+      : syncBadge.status === 'buffering' || (isViewerLiveStream && !hasRemoteMovieTracks && !hasFirstFrame)
+      ? 'bg-amber-500/20 text-amber-200 border-amber-500/30'
+      : syncBadge.status === 'adjusting'
+      ? 'bg-indigo-500/20 text-indigo-200 border-indigo-500/30'
+      : 'bg-emerald-500/20 text-emerald-200 border-emerald-500/30';
+
+  return (
+    <div
+      ref={stageRef}
+      className="relative flex h-full w-full flex-col overflow-hidden rounded-2xl border border-indigo-500/30 bg-[#04070d] shadow-2xl"
+    >
+      {/* Top Status Bar */}
+      <div className="z-10 flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 bg-[#090e1a]/95 px-3 py-2">
+        <div className="flex min-w-0 items-center gap-2">
+          <Film className="h-4 w-4 shrink-0 text-indigo-400" />
+          <span className="truncate text-xs sm:text-sm font-medium text-white max-w-[160px] sm:max-w-[280px]">
+            {watchParty.title}
+          </span>
+          {resolutionLabel && (
+            <span className="rounded-md bg-indigo-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-200 tabular-nums">
+              {resolutionLabel}
+            </span>
+          )}
+          <span className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10px] font-medium ${badgeColor}`}>
+            {isHost && isStreamingLive && <Radio className="h-3 w-3 animate-pulse" />}
+            {!isHost && (isBuffering || (isViewerLiveStream && !hasRemoteMovieTracks)) && (
+              <Loader2 className="h-3 w-3 animate-spin" />
+            )}
+            <span>{badgeLabel}</span>
+          </span>
+          {(isHostLocalStream || isViewerLiveStream) && (
+            <span
+              className={`hidden sm:inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
+                streamHasAudio
+                  ? 'bg-emerald-500/15 text-emerald-300'
+                  : 'bg-slate-800 text-slate-400'
+              }`}
+              title={streamHasAudio ? 'Movie audio track active' : 'Waiting for movie audio track'}
+            >
+              {streamHasAudio ? <Volume2 className="h-3 w-3" /> : <VolumeX className="h-3 w-3" />}
+              <span>{streamHasAudio ? 'Audio' : 'No audio'}</span>
+            </span>
+          )}
+        </div>
+
+        {/* Host-only Source & Stop Controls */}
+        {isHost && (
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setShowPicker(true)}
+              className="rounded-lg border border-slate-700 bg-slate-800/80 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-700 cursor-pointer"
+            >
+              Source
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                onStopMovieStream();
+                onStop();
+              }}
+              className="inline-flex items-center gap-1 rounded-lg bg-rose-600/90 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-rose-500 cursor-pointer"
+            >
+              <X className="h-3 w-3" />
+              <span>Stop</span>
+            </button>
+          </div>
+        )}
+      </div>
+
+      {/* Main Movie Stage */}
+      <div className="relative flex flex-1 items-center justify-center min-h-0 w-full bg-black">
+        {/* Dedicated HTML <audio> element for remote movie audio (prevents muted-video silence & duplicate audio) */}
+        <audio ref={remoteAudioRef} autoPlay playsInline className="hidden" />
+
+        <video
+          ref={videoRef}
+          src={
+            isHostLocalStream
+              ? localFileUrl || undefined
+              : isUrlMode
+              ? watchParty.url
+              : undefined
+          }
+          autoPlay={isViewerLiveStream}
+          muted={isViewerLiveStream ? true : speakerMuted || localMuted}
+          playsInline
+          preload="auto"
+          onLoadedMetadata={(e) => {
+            const el = e.currentTarget;
+            updateResolution();
+            const dur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : 0;
+            if (dur > 0) setDuration(dur);
+            setVideoError(null);
+
+            if (isHostLocalStream) {
+              // Automatically start playback & capture WebRTC movie stream!
+              onControl({
+                action: 'play',
+                currentTime: 0,
+                durationSec: dur > 0 ? dur : undefined,
+                playbackRate: el.playbackRate,
+                isPlaying: true,
+              });
+              void el
+                .play()
+                .then(() => captureAndPublishHostVideo(el))
+                .catch(() => {
+                  setNeedsTapToPlay(true);
+                });
+            } else if (!isHost && isUrlMode && watchParty.currentTime > 0) {
+              try {
+                const nowServer = Date.now() + clockOffsetMs;
+                const extra = watchParty.isPlaying
+                  ? Math.max(0, (nowServer - watchParty.updatedAt) / 1000) *
+                    watchParty.playbackRate
+                  : 0;
+                el.currentTime = watchParty.currentTime + extra;
+                el.playbackRate = watchParty.playbackRate;
+                if (watchParty.isPlaying) void el.play().catch(() => setNeedsTapToPlay(true));
+              } catch {
+                // noop
+              }
+            }
+          }}
+          onLoadedData={(e) => {
+            if (e.currentTarget.videoWidth > 0) {
+              setHasFirstFrame(true);
+              setIsBuffering(false);
+              updateResolution();
+              if (!isHost) reportSync('synced', 0, true);
+            }
+          }}
+          onResize={(e) => {
+            updateResolution();
+            if (e.currentTarget.videoWidth > 0) {
+              setHasFirstFrame(true);
+              setIsBuffering(false);
+            }
+          }}
+          onTimeUpdate={(e) => {
+            if (isViewerLiveStream && e.currentTarget.videoWidth > 0) {
+              if (!hasFirstFrame) setHasFirstFrame(true);
+              if (isBuffering) setIsBuffering(false);
+            }
+            if (!isViewerLiveStream && !isSeekingRef.current) {
+              setCurrentTime(e.currentTarget.currentTime);
+            }
+          }}
+          onPlay={(e) => {
+            setIsPlayingLocal(true);
+            setIsBuffering(false);
+            setNeedsTapToPlay(false);
+            if (isHostLocalStream) {
+              void captureAndPublishHostVideo(e.currentTarget);
+            } else if (!isHost) {
+              reportSync('synced', syncBadge.driftMs, true);
+            }
+          }}
+          onPause={() => setIsPlayingLocal(false)}
+          onWaiting={() => {
+            // Do not black out live WebRTC movies on brief frame gaps; show subtle top badge instead
+            if (!isViewerLiveStream || !hasFirstFrame) {
+              setIsBuffering(true);
+              reportSync('buffering', syncBadge.driftMs, true);
+            }
+          }}
+          onPlaying={(e) => {
+            setIsBuffering(false);
+            setNeedsTapToPlay(false);
+            if (e.currentTarget.videoWidth > 0) setHasFirstFrame(true);
+            if (isHostLocalStream) {
+              void captureAndPublishHostVideo(e.currentTarget);
+            }
+            reportSync('synced', 0, true);
+          }}
+          onCanPlay={(e) => {
+            setIsBuffering(false);
+            if (e.currentTarget.videoWidth > 0) setHasFirstFrame(true);
+            if (!isHost && hasRemoteMovieTracks) reportSync('synced', syncBadge.driftMs);
+          }}
+          onError={() => {
+            if (isViewerLiveStream) return;
+            setVideoError(
+              isHostLocalStream
+                ? 'This browser cannot decode this video format natively. Try an H.264/AAC .mp4 or .webm file, or use Live Screen Share.'
+                : 'Unable to play this video URL. Confirm it is a direct CORS-friendly .mp4/.webm link (no DRM) or stream a local file.'
+            );
+            reportSync('buffering', 0, true);
+          }}
+          onClick={() => {
+            if (isHost) handleHostPlayPause();
+          }}
+          className={`h-full w-full object-contain ${isHost ? 'cursor-pointer' : ''} ${
+            isViewerLiveStream && !hasFirstFrame && !hasRemoteMovieTracks ? 'opacity-0' : 'opacity-100'
+          }`}
+        />
+
+        {/* Viewer waiting / buffering ONLY before the first frame arrives (never blocks active playback!) */}
+        {((isViewerLiveStream && !hasFirstFrame) || (!isViewerLiveStream && isBuffering)) && !videoError ? (
+          <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center bg-black/60 px-6 text-center">
+            <Loader2 className="h-9 w-9 animate-spin text-indigo-400" />
+            <p className="mt-3 text-sm font-medium text-white">
+              {isViewerLiveStream && !hasRemoteMovieTracks
+                ? 'Connecting to host’s live movie stream…'
+                : 'Buffering movie stream…'}
+            </p>
+            {isViewerLiveStream && !hasRemoteMovieTracks && (
+              <p className="mt-1 text-xs text-slate-400 max-w-sm">
+                The host is streaming directly from their device. Video and audio will appear automatically once playback begins.
+              </p>
+            )}
+          </div>
+        ) : null}
+
+        {/* Explicit Enable Audio button when browser blocks unmuted autoplay */}
+        {isViewerLiveStream && needsEnableAudio && streamHasAudio && !speakerMuted && !localMuted && (
+          <button
+            type="button"
+            onClick={() => {
+              const audioEl = remoteAudioRef.current;
+              if (!audioEl) return;
+              audioEl.muted = false;
+              audioEl.volume = localVolume > 0 ? localVolume : 1;
+              void audioEl
+                .play()
+                .then(() => {
+                  setNeedsEnableAudio(false);
+                  console.log('[PrivateRoom:ViewerAudio] Movie audio enabled by user click');
+                })
+                .catch((err) => {
+                  console.warn('[PrivateRoom:ViewerAudio] Failed to enable movie audio', {
+                    name: (err as DOMException)?.name,
+                    message: (err as DOMException)?.message,
+                  });
+                });
+            }}
+            className="absolute bottom-5 left-1/2 -translate-x-1/2 z-20 inline-flex items-center gap-2 rounded-full bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white shadow-2xl shadow-indigo-950/60 hover:bg-indigo-500 active:scale-95 transition cursor-pointer"
+          >
+            <Volume2 className="h-4 w-4" />
+            <span>Enable Movie Audio</span>
+          </button>
+        )}
+
+        {/* One-tap play overlay if browser blocks autoplay with sound */}
+        {needsTapToPlay && !videoError && (isHostLocalStream || hasRemoteMovieTracks || isUrlMode) && (
+          <button
+            type="button"
+            onClick={() => {
+              const el = videoRef.current;
+              if (!el) return;
+              el.muted = speakerMuted || localMuted;
+              void el
+                .play()
+                .then(() => {
+                  setNeedsTapToPlay(false);
+                  if (isHostLocalStream) void captureAndPublishHostVideo(el);
+                })
+                .catch(() => {});
+            }}
+            className="absolute inset-0 flex flex-col items-center justify-center bg-black/55 backdrop-blur-[2px] cursor-pointer"
+          >
+            <div className="flex h-16 w-16 items-center justify-center rounded-full bg-indigo-600 text-white shadow-2xl">
+              <Play className="h-7 w-7 ml-0.5" />
+            </div>
+            <span className="mt-3 text-sm font-semibold text-white">
+              {isHost ? 'Click to start streaming movie & audio' : 'Tap to play movie with sound'}
+            </span>
+          </button>
+        )}
+
+        {/* Clear Honest Error Banner */}
+        {videoError && (
+          <div className="absolute inset-0 flex items-center justify-center bg-black/85 p-6">
+            <div className="max-w-md rounded-2xl border border-rose-500/40 bg-rose-950/70 p-5 text-center">
+              <AlertTriangle className="mx-auto h-7 w-7 text-rose-400 mb-2" />
+              <p className="text-sm font-medium text-rose-100">{videoError}</p>
+              {isHost && onSwitchToScreenShare && (
+                <button
+                  type="button"
+                  onClick={onSwitchToScreenShare}
+                  className="mt-3 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500 cursor-pointer"
+                >
+                  Switch to Live Screen Share
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Synchronized Control Bar */}
+      <div className="shrink-0 border-t border-slate-800/80 bg-[#090e1a]/95 px-3 py-2.5">
+        <div className="flex items-center gap-2">
+          {/* Play/Pause */}
+          <button
+            type="button"
+            disabled={!isHost}
+            onClick={handleHostPlayPause}
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-slate-800 text-white hover:bg-indigo-600 disabled:opacity-45 disabled:hover:bg-slate-800 cursor-pointer disabled:cursor-not-allowed transition"
+            title={isHost ? (effectiveIsPlaying ? 'Pause for everyone' : 'Play for everyone') : 'Host controls playback'}
+          >
+            {effectiveIsPlaying ? <Pause className="h-4 w-4" /> : <Play className="h-4 w-4" />}
+          </button>
+
+          {/* Host Seek -10s / +10s */}
+          {isHost && (
+            <>
+              <button
+                type="button"
+                onClick={() => handleHostSkip(-10)}
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-300 hover:bg-slate-800 hover:text-white cursor-pointer"
+                title="Back 10 seconds"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => handleHostSkip(10)}
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-300 hover:bg-slate-800 hover:text-white cursor-pointer"
+                title="Forward 10 seconds"
+              >
+                <RotateCw className="h-3.5 w-3.5" />
+              </button>
+            </>
+          )}
+
+          <span className="w-12 shrink-0 text-right font-mono text-[11px] text-slate-300 tabular-nums">
+            {formatClock(currentTime)}
+          </span>
+
+          {/* Scrubber / Synced Host Timeline */}
+          <input
+            type="range"
+            min={0}
+            max={duration > 0 ? duration : 100}
+            step={0.5}
+            value={Math.min(currentTime, duration > 0 ? duration : 100)}
+            disabled={!isHost}
+            onChange={(e) => {
+              isSeekingRef.current = true;
+              setCurrentTime(Number(e.target.value));
+            }}
+            onMouseUp={(e) => handleHostSeekCommit(Number((e.target as HTMLInputElement).value))}
+            onTouchEnd={(e) => handleHostSeekCommit(Number((e.target as HTMLInputElement).value))}
+            onKeyUp={(e) => handleHostSeekCommit(Number((e.target as HTMLInputElement).value))}
+            className="h-1.5 flex-1 accent-indigo-500 cursor-pointer disabled:opacity-70 disabled:cursor-not-allowed"
+            aria-label="Movie playback position"
+          />
+
+          <span className="w-12 shrink-0 font-mono text-[11px] text-slate-400 tabular-nums">
+            {formatClock(duration)}
+          </span>
+
+          {/* Speed selector */}
+          <select
+            value={playbackRate}
+            disabled={!isHost}
+            onChange={(e) => handleHostRateChange(Number(e.target.value))}
+            className="rounded-lg border border-slate-700 bg-slate-800 px-1.5 py-1 text-[11px] font-medium text-slate-200 disabled:opacity-50 cursor-pointer disabled:cursor-not-allowed"
+            aria-label="Playback speed"
+            title={isHost ? 'Playback speed (synced to everyone)' : 'Synced to host speed'}
+          >
+            <option value={0.5}>0.5x</option>
+            <option value={0.75}>0.75x</option>
+            <option value={1}>1x</option>
+            <option value={1.25}>1.25x</option>
+            <option value={1.5}>1.5x</option>
+            <option value={2}>2x</option>
+          </select>
+
+          {/* Local player volume */}
+          <button
+            type="button"
+            onClick={() => setLocalMuted((m) => !m)}
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-300 hover:bg-slate-800 hover:text-white cursor-pointer"
+            title={localMuted || speakerMuted ? 'Unmute movie' : 'Mute movie'}
+          >
+            {localMuted || speakerMuted ? (
+              <VolumeX className="h-4 w-4 text-rose-400" />
+            ) : (
+              <Volume2 className="h-4 w-4" />
+            )}
+          </button>
+
+          <input
+            type="range"
+            min={0}
+            max={1}
+            step={0.05}
+            value={localMuted ? 0 : localVolume}
+            onChange={(e) => {
+              const v = Number(e.target.value);
+              setLocalVolume(v);
+              if (v > 0) setLocalMuted(false);
+            }}
+            className="hidden sm:block w-16 h-1.5 accent-indigo-500 cursor-pointer"
+            aria-label="Movie volume"
+          />
+
+          <button
+            type="button"
+            onClick={() => void toggleFullscreen()}
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-300 hover:bg-slate-800 hover:text-white cursor-pointer"
+            title={isFullscreen ? 'Exit fullscreen' : 'Fullscreen'}
+          >
+            {isFullscreen ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
