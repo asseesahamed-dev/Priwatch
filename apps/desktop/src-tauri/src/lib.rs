@@ -846,6 +846,349 @@ fn start_movie_transcode(
     })
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SmartMovieStreamInfo {
+    url: String,
+    file_name: String,
+    file_size: u64,
+    mime_type: String,
+    mode: String,
+    duration_sec: f64,
+    video_codec: String,
+    audio_codec: String,
+    audio_channels: u32,
+    start_time_sec: f64,
+}
+
+fn probe_codecs_quick(
+    app: &tauri::AppHandle,
+    input_path: &str,
+) -> Option<(String, String, String, u32, u32, f64)> {
+    let ffprobe = find_binary("ffprobe", app)?;
+    let mut cmd = Command::new(ffprobe);
+    cmd.args([
+        "-v",
+        "quiet",
+        "-print_format",
+        "json",
+        "-show_format",
+        "-show_streams",
+        input_path,
+    ]);
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let output = cmd.output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+    let streams = parsed.get("streams").and_then(|v| v.as_array())?;
+    let mut v_codec = String::new();
+    let mut pix_fmt = String::new();
+    let mut height = 0u32;
+    let mut a_codec = String::new();
+    let mut a_channels = 0u32;
+
+    for s in streams {
+        match s.get("codec_type").and_then(|v| v.as_str()) {
+            Some("video") if v_codec.is_empty() => {
+                v_codec = s
+                    .get("codec_name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                pix_fmt = s
+                    .get("pix_fmt")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                height = s.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            }
+            Some("audio") if a_codec.is_empty() => {
+                a_codec = s
+                    .get("codec_name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                a_channels = s.get("channels").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            }
+            _ => {}
+        }
+    }
+    let duration_sec = parsed
+        .get("format")
+        .and_then(|f| f.get("duration"))
+        .and_then(|v| v.as_str())
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or(0.0);
+
+    Some((v_codec, pix_fmt, a_codec, a_channels, height, duration_sec))
+}
+
+fn spawn_ffmpeg_pipe(
+    ffmpeg: &Path,
+    input_path: &str,
+    start_time_sec: f64,
+    copy_video: bool,
+    copy_audio: bool,
+) -> Result<Child, String> {
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args(["-hide_banner", "-loglevel", "error"]);
+    if start_time_sec > 0.5 {
+        cmd.args(["-ss", &format!("{start_time_sec:.2}")]);
+    }
+    cmd.args(["-i", input_path, "-map", "0:v:0", "-map", "0:a:0?"]);
+    if copy_video {
+        cmd.args(["-c:v", "copy"]);
+    } else {
+        cmd.args([
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-tune",
+            "zerolatency",
+            "-crf",
+            "22",
+            "-pix_fmt",
+            "yuv420p",
+            "-vf",
+            "scale=-2:'min(1080,ih)'",
+            "-g",
+            "48",
+            "-keyint_min",
+            "48",
+            "-sc_threshold",
+            "0",
+        ]);
+    }
+    if copy_audio {
+        cmd.args(["-c:a", "copy"]);
+    } else {
+        cmd.args([
+            "-c:a",
+            "aac",
+            "-ac",
+            "2",
+            "-ar",
+            "48000",
+            "-b:a",
+            "192k",
+            "-af",
+            "aresample=async=1:first_pts=0",
+        ]);
+    }
+    cmd.args([
+        "-movflags",
+        "frag_keyframe+empty_moov+default_base_moof",
+        "-f",
+        "mp4",
+        "pipe:1",
+    ])
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null());
+
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    cmd.spawn()
+        .map_err(|e| format!("Failed to start FFmpeg live compatibility stream: {e}"))
+}
+
+#[tauri::command]
+fn start_smart_movie_stream(
+    app: tauri::AppHandle,
+    state: State<'_, TranscodeState>,
+    file_path: String,
+    start_time_sec: Option<f64>,
+) -> Result<SmartMovieStreamInfo, String> {
+    let path = PathBuf::from(&file_path);
+    if !path.is_file() {
+        return Err("Selected movie file does not exist.".to_string());
+    }
+    let metadata =
+        fs::metadata(&path).map_err(|e| format!("Could not read movie file metadata: {e}"))?;
+    let file_size = metadata.len();
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "movie".to_string());
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let start_sec = start_time_sec.unwrap_or(0.0).max(0.0);
+
+    let probed = probe_codecs_quick(&app, &file_path);
+    let (v_codec, pix_fmt, a_codec, a_channels, height, duration_sec) = probed
+        .clone()
+        .unwrap_or_else(|| (String::new(), String::new(), String::new(), 0, 0, 0.0));
+
+    let is_mp4_like = matches!(ext.as_str(), "mp4" | "m4v" | "mov");
+    let is_webm = ext == "webm";
+    let video_ok = (v_codec == "h264" || v_codec == "avc1")
+        && (pix_fmt.is_empty() || pix_fmt == "yuv420p" || pix_fmt == "yuvj420p")
+        && height <= 1080;
+    let audio_ok = a_codec.is_empty()
+        || ((a_codec == "aac" || a_codec == "mp4a") && a_channels <= 2);
+
+    let direct_compatible = (is_webm && a_channels <= 2) || (is_mp4_like && video_ok && audio_ok);
+
+    // Fast path: 0% CPU direct disk Range server when already WebView2-safe & stereo
+    if direct_compatible || (probed.is_none() && (is_mp4_like || is_webm)) {
+        let direct = start_local_movie_server(state, file_path)?;
+        return Ok(SmartMovieStreamInfo {
+            url: direct.url,
+            file_name: direct.file_name,
+            file_size: direct.file_size,
+            mime_type: direct.mime_type,
+            mode: "direct".to_string(),
+            duration_sec,
+            video_codec: v_codec,
+            audio_codec: a_codec,
+            audio_channels: a_channels,
+            start_time_sec: 0.0,
+        });
+    }
+
+    // Compatibility path: use bundled FFmpeg to remux/transcode HEVC/MKV/AC3/EAC3/5.1 -> H.264 + stereo AAC live!
+    let ffmpeg = find_binary("ffmpeg", &app).ok_or_else(|| {
+        "This movie uses an unsupported codec (e.g. HEVC/MKV/Dolby AC3) and FFmpeg was not found.".to_string()
+    })?;
+
+    stop_local_stream(&state);
+    if let Ok(mut guard) = state.child.lock() {
+        if let Some(mut old_child) = guard.take() {
+            let _ = old_child.kill();
+            let _ = old_child.wait();
+        }
+    }
+
+    let copy_video = video_ok;
+    let copy_audio = audio_ok && !a_codec.is_empty();
+    let mode = if copy_video { "remux" } else { "transcode" }.to_string();
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("Could not bind local compatibility stream port: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("Could not read local port: {e}"))?
+        .port();
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = STREAM_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let token = format!("{nanos:x}{seq:x}");
+    let expected_path = format!("/live/{token}");
+    let url = format!("http://127.0.0.1:{port}{expected_path}");
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown_clone = Arc::clone(&shutdown);
+    let expected_clone = expected_path.clone();
+    let file_path_clone = file_path.clone();
+    let ffmpeg_clone = ffmpeg.clone();
+
+    thread::spawn(move || {
+        for incoming in listener.incoming() {
+            if shutdown_clone.load(Ordering::SeqCst) {
+                break;
+            }
+            let Ok(mut stream) = incoming else { continue };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut req_buf = Vec::with_capacity(1024);
+            let mut tmp = [0u8; 1024];
+            loop {
+                match stream.read(&mut tmp) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        req_buf.extend_from_slice(&tmp[..n]);
+                        if req_buf.windows(4).any(|w| w == b"\r\n\r\n") || req_buf.len() >= 16384 {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let req_text = String::from_utf8_lossy(&req_buf);
+            let first_line = req_text.lines().next().unwrap_or("");
+            let mut parts = first_line.split_whitespace();
+            let method = parts.next().unwrap_or("");
+            let target = parts.next().unwrap_or("").split('?').next().unwrap_or("");
+
+            let cors_headers = "Access-Control-Allow-Origin: *\r\n\
+Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n\
+Access-Control-Allow-Headers: Range, Content-Type\r\n\
+Cache-Control: no-store\r\n\
+Connection: close\r\n";
+
+            if method == "OPTIONS" {
+                let _ = stream.write_all(format!("HTTP/1.1 204 No Content\r\n{cors_headers}\r\n").as_bytes());
+                continue;
+            }
+            if target != expected_clone {
+                let _ = stream.write_all(format!("HTTP/1.1 403 Forbidden\r\n{cors_headers}Content-Length: 0\r\n\r\n").as_bytes());
+                continue;
+            }
+            if method == "HEAD" {
+                let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\n{cors_headers}\r\n").as_bytes());
+                continue;
+            }
+
+            let Ok(mut child) =
+                spawn_ffmpeg_pipe(&ffmpeg_clone, &file_path_clone, start_sec, copy_video, copy_audio)
+            else {
+                let _ = stream.write_all(format!("HTTP/1.1 500 Internal Server Error\r\n{cors_headers}Content-Length: 0\r\n\r\n").as_bytes());
+                continue;
+            };
+
+            let headers = format!("HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\n{cors_headers}\r\n");
+            if stream.write_all(headers.as_bytes()).is_err() {
+                let _ = child.kill();
+                let _ = child.wait();
+                continue;
+            }
+
+            if let Some(mut stdout) = child.stdout.take() {
+                let mut buf = vec![0u8; 65536];
+                while !shutdown_clone.load(Ordering::Relaxed) {
+                    match stdout.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if stream.write_all(&buf[..n]).is_err() {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    });
+
+    if let Ok(mut guard) = state.local_stream.lock() {
+        *guard = Some(LocalStreamHandle { shutdown, port });
+    }
+
+    Ok(SmartMovieStreamInfo {
+        url,
+        file_name,
+        file_size,
+        mime_type: "video/mp4".to_string(),
+        mode,
+        duration_sec,
+        video_codec: v_codec,
+        audio_codec: a_codec,
+        audio_channels: a_channels,
+        start_time_sec: start_sec,
+    })
+}
+
 #[tauri::command]
 fn stop_movie_transcode(state: State<'_, TranscodeState>) -> Result<(), String> {
     cleanup_transcode(&state);
@@ -860,6 +1203,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             pick_movie_file,
             start_local_movie_server,
+            start_smart_movie_stream,
             stop_local_movie_server,
             check_ffmpeg_available,
             probe_movie_file,

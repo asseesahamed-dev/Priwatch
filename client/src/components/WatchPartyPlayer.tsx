@@ -29,7 +29,7 @@ import {
 import {
   isTauriDesktop,
   pickNativeMovieFile,
-  startNativeLocalMovieServer,
+  startNativeSmartMovieStream,
   stopNativeLocalMovieServer,
 } from '../lib/desktopBridge';
 import { formatResolutionLabel } from '../lib/webrtcQuality';
@@ -146,6 +146,9 @@ export function WatchPartyPlayer({
   const [titleInput, setTitleInput] = useState('');
   const [localFileUrl, setLocalFileUrl] = useState<string | null>(null);
   const [isDesktopLocalStream, setIsDesktopLocalStream] = useState(false);
+  const [desktopFilePath, setDesktopFilePath] = useState<string | null>(null);
+  const [desktopStreamMode, setDesktopStreamMode] = useState<'direct' | 'remux' | 'transcode' | null>(null);
+  const [seekBaseOffsetSec, setSeekBaseOffsetSec] = useState(0);
   const [largeFileNotice, setLargeFileNotice] = useState<string | null>(null);
   const [showPicker, setShowPicker] = useState(false);
 
@@ -213,6 +216,9 @@ export function WatchPartyPlayer({
       }
       setLocalFileUrl(null);
       setIsDesktopLocalStream(false);
+      setDesktopFilePath(null);
+      setDesktopStreamMode(null);
+      setSeekBaseOffsetSec(0);
       setLargeFileNotice(null);
       setIsStreamingLive(false);
       setStreamHasAudio(false);
@@ -695,14 +701,14 @@ export function WatchPartyPlayer({
       if (!el || el.paused) return;
       onControl({
         action: 'heartbeat',
-        currentTime: el.currentTime,
-        durationSec: Number.isFinite(el.duration) && el.duration > 0 ? el.duration : undefined,
+        currentTime: seekBaseOffsetSec + el.currentTime,
+        durationSec: duration > 0 ? duration : (Number.isFinite(el.duration) && el.duration > 0 ? el.duration : undefined),
         playbackRate: el.playbackRate,
         isPlaying: true,
       });
     }, 3000);
     return () => window.clearInterval(timer);
-  }, [isHost, watchParty?.active, onControl]);
+  }, [isHost, watchParty?.active, onControl, seekBaseOffsetSec, duration]);
 
   // Attach fullscreen bottom-right participant PiP video stream (strictly muted to prevent echo)
   useEffect(() => {
@@ -761,13 +767,25 @@ export function WatchPartyPlayer({
         localObjectUrlRef.current = null;
       }
 
-      const info = await startNativeLocalMovieServer(filePath);
+      const info = await startNativeSmartMovieStream(filePath, 0);
+      setDesktopFilePath(filePath);
+      setDesktopStreamMode(info.mode);
+      setSeekBaseOffsetSec(0);
+      if (info.durationSec > 0) {
+        setDuration(info.durationSec);
+        onHostDurationDetected?.(info.durationSec);
+      }
       onHostDesktopMovieSelected?.(filePath, info.fileName);
       setLocalFileUrl(info.url);
       setIsDesktopLocalStream(true);
+      const gb = (info.fileSize / (1024 * 1024 * 1024)).toFixed(1);
       setLargeFileNotice(
-        info.fileSize > 2.5 * 1024 * 1024 * 1024
-          ? `Direct disk streaming active (${(info.fileSize / (1024 * 1024 * 1024)).toFixed(1)} GB) — low-memory mode enabled.`
+        info.mode === 'transcode'
+          ? `Auto-Transcode active (${info.videoCodec || 'video'}→H.264, ${info.audioCodec || 'audio'}→Stereo AAC · ${gb} GB)`
+          : info.mode === 'remux'
+          ? `Fast Remux active (H.264 copy, ${info.audioCodec || 'audio'}→Stereo AAC · ${gb} GB)`
+          : info.fileSize > 2.5 * 1024 * 1024 * 1024
+          ? `Direct disk stream (${gb} GB) — 0% CPU low-memory mode`
           : null
       );
       setVideoError(null);
@@ -778,6 +796,7 @@ export function WatchPartyPlayer({
         sourceType: 'local',
         title: info.fileName,
         fileSize: info.fileSize,
+        durationSec: info.durationSec > 0 ? info.durationSec : undefined,
       });
       setShowPicker(false);
     } catch (err) {
@@ -835,8 +854,8 @@ export function WatchPartyPlayer({
         .catch(() => {});
       onControl({
         action: 'play',
-        currentTime: el.currentTime,
-        durationSec: Number.isFinite(el.duration) && el.duration > 0 ? el.duration : undefined,
+        currentTime: seekBaseOffsetSec + el.currentTime,
+        durationSec: duration > 0 ? duration : (Number.isFinite(el.duration) && el.duration > 0 ? el.duration : undefined),
         playbackRate: el.playbackRate,
         isPlaying: true,
       });
@@ -844,8 +863,8 @@ export function WatchPartyPlayer({
       el.pause();
       onControl({
         action: 'pause',
-        currentTime: el.currentTime,
-        durationSec: Number.isFinite(el.duration) && el.duration > 0 ? el.duration : undefined,
+        currentTime: seekBaseOffsetSec + el.currentTime,
+        durationSec: duration > 0 ? duration : (Number.isFinite(el.duration) && el.duration > 0 ? el.duration : undefined),
         playbackRate: el.playbackRate,
         isPlaying: false,
       });
@@ -856,9 +875,36 @@ export function WatchPartyPlayer({
     const el = videoRef.current;
     if (!el || !isHost) return;
     const clamped = Math.max(0, duration > 0 ? Math.min(duration, newTime) : newTime);
+    isSeekingRef.current = false;
+
+    // For live FFmpeg remux/transcode streams (MKV/HEVC/AC3), restart FFmpeg cleanly at the sought timestamp!
+    if (
+      isDesktopLocalStream &&
+      desktopFilePath &&
+      (desktopStreamMode === 'remux' || desktopStreamMode === 'transcode')
+    ) {
+      setSeekBaseOffsetSec(clamped);
+      setCurrentTime(clamped);
+      void startNativeSmartMovieStream(desktopFilePath, clamped)
+        .then((info) => {
+          setLocalFileUrl(info.url);
+          onControl({
+            action: 'seek',
+            currentTime: clamped,
+            durationSec: duration > 0 ? duration : info.durationSec || undefined,
+            playbackRate: el.playbackRate,
+            isPlaying: true,
+          });
+          onHostSeekCommitNotify?.(clamped);
+        })
+        .catch((err) => {
+          setVideoError(err instanceof Error ? err.message : 'Seek failed.');
+        });
+      return;
+    }
+
     el.currentTime = clamped;
     setCurrentTime(clamped);
-    isSeekingRef.current = false;
     onControl({
       action: 'seek',
       currentTime: clamped,
@@ -872,7 +918,7 @@ export function WatchPartyPlayer({
   const handleHostSkip = (deltaSec: number) => {
     const el = videoRef.current;
     if (!el || !isHost) return;
-    handleHostSeekCommit(el.currentTime + deltaSec);
+    handleHostSeekCommit(seekBaseOffsetSec + el.currentTime + deltaSec);
   };
 
   const handleHostRateChange = (rate: number) => {
@@ -1227,8 +1273,9 @@ export function WatchPartyPlayer({
               if (isBuffering) setIsBuffering(false);
             }
             if (!isViewerLiveStream && !isSeekingRef.current) {
-              setCurrentTime(e.currentTarget.currentTime);
-              if (isHost) onHostTimeUpdateNotify?.(e.currentTarget.currentTime, !e.currentTarget.paused);
+              const adjusted = seekBaseOffsetSec + e.currentTarget.currentTime;
+              setCurrentTime(adjusted);
+              if (isHost) onHostTimeUpdateNotify?.(adjusted, !e.currentTarget.paused);
             }
           }}
           onPlay={(e) => {

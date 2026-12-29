@@ -31,6 +31,15 @@ export interface LocalMovieServerInfo {
   mimeType: string;
 }
 
+export interface SmartMovieStreamInfo extends LocalMovieServerInfo {
+  mode: 'direct' | 'remux' | 'transcode';
+  durationSec: number;
+  videoCodec: string;
+  audioCodec: string;
+  audioChannels: number;
+  startTimeSec: number;
+}
+
 export function isTauriDesktop(): boolean {
   return typeof window !== 'undefined' && Boolean(window.__TAURI_INTERNALS__?.invoke);
 }
@@ -50,6 +59,16 @@ export async function startNativeLocalMovieServer(
   filePath: string
 ): Promise<LocalMovieServerInfo> {
   return invoke<LocalMovieServerInfo>('start_local_movie_server', { filePath });
+}
+
+export async function startNativeSmartMovieStream(
+  filePath: string,
+  startTimeSec = 0
+): Promise<SmartMovieStreamInfo> {
+  return invoke<SmartMovieStreamInfo>('start_smart_movie_stream', {
+    filePath,
+    startTimeSec,
+  });
 }
 
 export async function stopNativeLocalMovieServer(): Promise<void> {
