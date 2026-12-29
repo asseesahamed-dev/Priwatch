@@ -7,7 +7,19 @@ import { LandingPage } from './pages/LandingPage';
 import { RoomClosedPage } from './pages/RoomClosedPage';
 import { RoomPage } from './pages/RoomPage';
 
+const IS_DOWNLOAD_ONLY = import.meta.env.VITE_DOWNLOAD_ONLY === 'true';
+
 export default function App() {
+  if (IS_DOWNLOAD_ONLY) {
+    return (
+      <BrowserRouter>
+        <Routes>
+          <Route path="*" element={<DownloadPage downloadOnly />} />
+        </Routes>
+      </BrowserRouter>
+    );
+  }
+
   return (
     <SessionProvider>
       <BrowserRouter>

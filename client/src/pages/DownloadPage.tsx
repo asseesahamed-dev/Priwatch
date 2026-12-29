@@ -11,7 +11,11 @@ import { Link } from 'react-router-dom';
 import { BrandLogo } from '../components/BrandLogo';
 import { RELEASE_CONFIG } from '../lib/releases';
 
-export function DownloadPage() {
+interface DownloadPageProps {
+  downloadOnly?: boolean;
+}
+
+export function DownloadPage({ downloadOnly = false }: DownloadPageProps) {
   const { version, windowsDownloadUrl, androidDownloadUrl, releasesPageUrl } = RELEASE_CONFIG;
 
   return (
@@ -25,13 +29,15 @@ export function DownloadPage() {
         <Link to="/" className="hover:opacity-90 transition">
           <BrandLogo size="md" />
         </Link>
-        <Link
-          to="/"
-          className="inline-flex items-center gap-1.5 rounded-xl border border-slate-800 bg-slate-900/75 px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800 hover:text-white transition"
-        >
-          <ArrowLeft className="h-3.5 w-3.5" />
-          <span>Open Web App</span>
-        </Link>
+        {!downloadOnly && (
+          <Link
+            to="/"
+            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-800 bg-slate-900/75 px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800 hover:text-white transition"
+          >
+            <ArrowLeft className="h-3.5 w-3.5" />
+            <span>Open Web App</span>
+          </Link>
+        )}
       </header>
 
       {/* Main */}
@@ -177,11 +183,18 @@ export function DownloadPage() {
         <div className="mt-8 flex w-full items-start gap-2.5 rounded-2xl border border-emerald-500/20 bg-emerald-500/10 px-4 py-3 text-xs text-emerald-200">
           <ShieldCheck className="h-4 w-4 shrink-0 text-emerald-400 mt-0.5" />
           <span>
-            No login, account registration, or meeting history. Official installers are hosted exclusively on GitHub Releases &mdash; or you can{' '}
-            <Link to="/" className="underline font-medium hover:text-white">
-              join directly in your browser
-            </Link>
-            .
+            No login, account registration, or meeting history. Official installers are hosted exclusively on GitHub Releases
+            {downloadOnly ? (
+              '. Install the Windows or Android app to create and join private rooms.'
+            ) : (
+              <>
+                {' '}&mdash; or you can{' '}
+                <Link to="/" className="underline font-medium hover:text-white">
+                  join directly in your browser
+                </Link>
+                .
+              </>
+            )}
           </span>
         </div>
 

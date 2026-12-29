@@ -1,5 +1,5 @@
 {
-  "buildCommand": "npm run build:shared && npm --prefix client run build",
+  "buildCommand": "npm run build:shared && VITE_DOWNLOAD_ONLY=true npm --prefix client run build",
   "outputDirectory": "client/dist",
   "installCommand": "npm --prefix server install --no-audit --no-fund && npm --prefix client install --no-audit --no-fund",
   "rewrites": [
