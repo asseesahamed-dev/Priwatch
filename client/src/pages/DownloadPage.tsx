@@ -3,7 +3,6 @@ import {
   ArrowLeft,
   Clock,
   Download,
-  ExternalLink,
   Eye,
   EyeOff,
   Loader2,
@@ -17,7 +16,8 @@ import { BrandLogo } from '../components/BrandLogo';
 import { SERVER_URL } from '../lib/api';
 import { RELEASE_CONFIG } from '../lib/releases';
 
-const UNLOCK_SESSION_KEY = 'priwatch_dl_unlocked';
+const UNLOCK_TOKEN_KEY = 'priwatch_dl_token';
+const DEFAULT_BACKEND_URL = 'https://privateroom-backend-1hi4.onrender.com';
 
 interface DownloadPageProps {
   downloadOnly?: boolean;
@@ -39,51 +39,69 @@ function formatMb(bytes: number | undefined): string | null {
 }
 
 export function DownloadPage({ downloadOnly = false }: DownloadPageProps) {
-  const { githubRepo, version: fallbackVersion, windowsDownloadUrl: fallbackWin, androidDownloadUrl: fallbackAnd, releasesPageUrl } = RELEASE_CONFIG;
+  const { version: fallbackVersion } = RELEASE_CONFIG;
+  const apiBase = SERVER_URL || DEFAULT_BACKEND_URL;
 
   const [live, setLive] = useState<LiveReleaseState>({
     version: fallbackVersion,
     windowsVersion: fallbackVersion,
     androidVersion: fallbackVersion,
-    windowsUrl: fallbackWin,
-    androidUrl: fallbackAnd,
+    windowsUrl: null,
+    androidUrl: null,
     windowsSizeLabel: null,
     androidSizeLabel: null,
   });
 
-  const [unlocked, setUnlocked] = useState<boolean>(() => {
+  const [downloadToken, setDownloadToken] = useState<string>(() => {
     try {
-      return window.sessionStorage.getItem(UNLOCK_SESSION_KEY) === '1';
+      return window.sessionStorage.getItem(UNLOCK_TOKEN_KEY) || '';
     } catch {
-      return false;
+      return '';
     }
   });
+  const unlocked = Boolean(downloadToken);
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [authLoading, setAuthLoading] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
 
+  const handleLock = () => {
+    setDownloadToken('');
+    setLive((prev) => ({ ...prev, windowsUrl: null, androidUrl: null }));
+    setUsername('');
+    setPassword('');
+    setAuthError(null);
+    try {
+      window.sessionStorage.removeItem(UNLOCK_TOKEN_KEY);
+    } catch {
+      // ignore storage errors
+    }
+  };
+
   const handleUnlock = async (e: FormEvent) => {
     e.preventDefault();
     setAuthError(null);
     setAuthLoading(true);
     try {
-      const apiBase = SERVER_URL || 'https://privateroom-backend-1hi4.onrender.com';
       const res = await fetch(`${apiBase}/api/download/verify`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ username: username.trim(), password }),
       });
-      const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
-      if (!res.ok || !data.ok) {
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        token?: string;
+        error?: string;
+      };
+      if (!res.ok || !data.ok || !data.token) {
         setAuthError(data.error || 'Incorrect username or password.');
         return;
       }
-      setUnlocked(true);
+      setDownloadToken(data.token);
       setPassword('');
       try {
-        window.sessionStorage.setItem(UNLOCK_SESSION_KEY, '1');
+        window.sessionStorage.setItem(UNLOCK_TOKEN_KEY, data.token);
       } catch {
         // ignore storage errors
       }
@@ -94,74 +112,89 @@ export function DownloadPage({ downloadOnly = false }: DownloadPageProps) {
     }
   };
 
-  const handleLock = () => {
-    setUnlocked(false);
-    setUsername('');
-    setPassword('');
-    setAuthError(null);
-    try {
-      window.sessionStorage.removeItem(UNLOCK_SESSION_KEY);
-    } catch {
-      // ignore storage errors
-    }
-  };
-
+  // Load latest version badge from safe public metadata endpoint (works even when GitHub repo is Private!)
   useEffect(() => {
-    if (!githubRepo) return;
     let cancelled = false;
-    type GhAsset = { name?: string; browser_download_url?: string; size?: number };
-    type GhRelease = { tag_name?: string; draft?: boolean; prerelease?: boolean; assets?: GhAsset[] };
-
-    void fetch(`https://api.github.com/repos/${githubRepo}/releases?per_page=5`, { cache: 'no-store' })
+    void fetch(`${apiBase}/api/releases/latest`, { cache: 'no-store' })
       .then((res) => (res.ok ? res.json() : null))
-      .then((releases: GhRelease[] | null) => {
-        if (cancelled || !Array.isArray(releases)) return;
-        const published = releases.filter((r) => !r.draft && !r.prerelease);
-        if (published.length === 0) return;
-
-        let winAsset: GhAsset | undefined;
-        let winVer = fallbackVersion;
-        let andAsset: GhAsset | undefined;
-        let andVer = fallbackVersion;
-
-        for (const rel of published) {
-          const assets = Array.isArray(rel.assets) ? rel.assets : [];
-          const ver = (rel.tag_name || fallbackVersion).replace(/^v/i, '');
-          if (!winAsset) {
-            const found = assets.find((a) => /Priwatch-Setup\.exe$/i.test(a.name || ''));
-            if (found) {
-              winAsset = found;
-              winVer = ver;
-            }
-          }
-          if (!andAsset) {
-            const found = assets.find((a) => /Priwatch\.apk$/i.test(a.name || ''));
-            if (found) {
-              andAsset = found;
-              andVer = ver;
-            }
-          }
-          if (winAsset && andAsset) break;
+      .then(
+        (
+          info: {
+            version?: string;
+            windowsVersion?: string;
+            androidVersion?: string;
+            windowsSizeBytes?: number | null;
+            androidSizeBytes?: number | null;
+          } | null
+        ) => {
+          if (cancelled || !info) return;
+          setLive((prev) => ({
+            ...prev,
+            version: info.version || prev.version,
+            windowsVersion: info.windowsVersion || info.version || prev.windowsVersion,
+            androidVersion: info.androidVersion || info.version || prev.androidVersion,
+            windowsSizeLabel: formatMb(info.windowsSizeBytes ?? undefined) || prev.windowsSizeLabel,
+            androidSizeLabel: formatMb(info.androidSizeBytes ?? undefined) || prev.androidSizeLabel,
+          }));
         }
-
-        const topVer = (published[0]?.tag_name || fallbackVersion).replace(/^v/i, '');
-        setLive({
-          version: topVer,
-          windowsVersion: winVer,
-          androidVersion: andVer,
-          windowsUrl: winAsset?.browser_download_url || fallbackWin,
-          androidUrl: andAsset?.browser_download_url || fallbackAnd,
-          windowsSizeLabel: formatMb(winAsset?.size),
-          androidSizeLabel: formatMb(andAsset?.size),
-        });
-      })
+      )
       .catch(() => {
-        // Keep /releases/latest/download/ fallback URLs if GitHub API is unreachable
+        // Ignore offline errors
       });
     return () => {
       cancelled = true;
     };
-  }, [githubRepo, fallbackVersion, fallbackWin, fallbackAnd]);
+  }, [apiBase]);
+
+  // Fetch protected short-lived download URLs ONLY after server verifies username + password
+  useEffect(() => {
+    if (!downloadToken) return;
+    let cancelled = false;
+    void fetch(`${apiBase}/api/download/releases`, {
+      cache: 'no-store',
+      headers: { Authorization: `Bearer ${downloadToken}` },
+    })
+      .then(async (res) => {
+        if (res.status === 401) {
+          if (!cancelled) {
+            handleLock();
+            setAuthError('Session expired. Please sign in again to download.');
+          }
+          return null;
+        }
+        return res.ok ? res.json() : null;
+      })
+      .then(
+        (
+          info: {
+            version?: string;
+            windowsVersion?: string;
+            androidVersion?: string;
+            windowsSizeBytes?: number | null;
+            androidSizeBytes?: number | null;
+            windowsUrl?: string | null;
+            androidUrl?: string | null;
+          } | null
+        ) => {
+          if (cancelled || !info) return;
+          setLive({
+            version: info.version || fallbackVersion,
+            windowsVersion: info.windowsVersion || info.version || fallbackVersion,
+            androidVersion: info.androidVersion || info.version || fallbackVersion,
+            windowsUrl: info.windowsUrl || null,
+            androidUrl: info.androidUrl || null,
+            windowsSizeLabel: formatMb(info.windowsSizeBytes ?? undefined),
+            androidSizeLabel: formatMb(info.androidSizeBytes ?? undefined),
+          });
+        }
+      )
+      .catch(() => {
+        // Keep current state on transient network blip
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [apiBase, downloadToken, fallbackVersion]);
 
   const {
     version,
@@ -387,17 +420,9 @@ export function DownloadPage({ downloadOnly = false }: DownloadPageProps) {
           </div>
         </div>
 
-        {releasesPageUrl && (
-          <a
-            href={releasesPageUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="mt-5 inline-flex items-center gap-1.5 text-xs font-medium text-indigo-400 hover:text-indigo-300 transition"
-          >
-            <span>View release notes &amp; all versions on GitHub Releases</span>
-            <ExternalLink className="h-3.5 w-3.5" />
-          </a>
-        )}
+        <p className="mt-5 text-center text-xs text-slate-400">
+          Download links stay active for 15 minutes per sign-in. Click <strong className="text-slate-200">Lock</strong> when finished.
+        </p>
           </>
         )}
 

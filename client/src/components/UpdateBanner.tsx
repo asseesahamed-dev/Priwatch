@@ -1,6 +1,9 @@
 import { useEffect, useState } from 'react';
 import { Download, Sparkles, X } from 'lucide-react';
+import { SERVER_URL } from '../lib/api';
 import { RELEASE_CONFIG } from '../lib/releases';
+
+const DOWNLOAD_PORTAL_URL = 'https://priwatch-tawny.vercel.app/';
 
 interface AvailableUpdate {
   latestVersion: string;
@@ -29,40 +32,36 @@ export function UpdateBanner() {
   const [dismissed, setDismissed] = useState(false);
 
   useEffect(() => {
-    const repo = RELEASE_CONFIG.githubRepo;
     const current = RELEASE_CONFIG.version;
-    if (!repo) return;
+    const apiBase = SERVER_URL || 'https://privateroom-backend-1hi4.onrender.com';
 
     let cancelled = false;
-    type GhAsset = { name?: string; browser_download_url?: string; size?: number };
-    type GhRelease = { tag_name?: string; draft?: boolean; prerelease?: boolean; assets?: GhAsset[] };
-
-    const check = () => {
-      void fetch(`https://api.github.com/repos/${repo}/releases/latest`, { cache: 'no-store' })
-        .then((res) => (res.ok ? res.json() : null))
-        .then((data: GhRelease | null) => {
-          if (cancelled || !data || data.draft || data.prerelease) return;
-          const latestClean = (data.tag_name || '').trim().replace(/^v/i, '');
-          if (!latestClean || !isNewerVersion(latestClean, current)) return;
-          const assets = Array.isArray(data.assets) ? data.assets : [];
-          const exeAsset = assets.find((a) => /Priwatch-Setup\.exe$/i.test(a.name || ''));
-          if (!exeAsset?.browser_download_url) return;
-          setUpdate({
-            latestVersion: latestClean,
-            currentVersion: current.replace(/^v/i, ''),
-            downloadUrl: exeAsset.browser_download_url,
-            sizeMb:
-              exeAsset.size && exeAsset.size > 0
-                ? `${(exeAsset.size / (1024 * 1024)).toFixed(1)} MB`
-                : null,
-          });
-        })
-        .catch(() => {
-          // Silent when offline
-        });
+    type MetaResp = {
+      version?: string;
+      windowsVersion?: string;
+      windowsSizeBytes?: number | null;
     };
 
-    check();
+    void fetch(`${apiBase}/api/releases/latest`, { cache: 'no-store' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: MetaResp | null) => {
+        if (cancelled || !data) return;
+        const latestClean = (data.windowsVersion || data.version || '').trim().replace(/^v/i, '');
+        if (!latestClean || !isNewerVersion(latestClean, current)) return;
+        setUpdate({
+          latestVersion: latestClean,
+          currentVersion: current.replace(/^v/i, ''),
+          downloadUrl: DOWNLOAD_PORTAL_URL,
+          sizeMb:
+            data.windowsSizeBytes && data.windowsSizeBytes > 0
+              ? `${(data.windowsSizeBytes / (1024 * 1024)).toFixed(1)} MB`
+              : null,
+        });
+      })
+      .catch(() => {
+        // Silent when offline
+      });
+
     return () => {
       cancelled = true;
     };

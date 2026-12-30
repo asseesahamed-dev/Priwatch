@@ -1,7 +1,9 @@
 import React, { useEffect, useState } from 'react';
 import { Linking, Pressable, StyleSheet, Text, View } from 'react-native';
 import { Download, X } from 'lucide-react-native';
-import { APP_VERSION, GITHUB_REPO } from '../config';
+import { APP_VERSION, SERVER_URL } from '../config';
+
+const DOWNLOAD_PORTAL_URL = 'https://priwatch-tawny.vercel.app/';
 
 interface AvailableUpdate {
   latestVersion: string;
@@ -30,30 +32,30 @@ export function UpdateBanner() {
   const [dismissed, setDismissed] = useState(false);
 
   useEffect(() => {
-    if (!GITHUB_REPO) return;
+    const apiBase = SERVER_URL || 'https://privateroom-backend-1hi4.onrender.com';
     let cancelled = false;
 
-    type GhAsset = { name?: string; browser_download_url?: string; size?: number };
-    type GhRelease = { tag_name?: string; draft?: boolean; prerelease?: boolean; assets?: GhAsset[] };
+    type MetaResp = {
+      version?: string;
+      androidVersion?: string;
+      androidSizeBytes?: number | null;
+    };
 
-    void fetch(`https://api.github.com/repos/${GITHUB_REPO}/releases/latest`, {
+    void fetch(`${apiBase}/api/releases/latest`, {
       headers: { 'Cache-Control': 'no-cache' },
     })
       .then((res) => (res.ok ? res.json() : null))
-      .then((data: GhRelease | null) => {
-        if (cancelled || !data || data.draft || data.prerelease) return;
-        const latestClean = (data.tag_name || '').trim().replace(/^v/i, '');
+      .then((data: MetaResp | null) => {
+        if (cancelled || !data) return;
+        const latestClean = (data.androidVersion || data.version || '').trim().replace(/^v/i, '');
         if (!latestClean || !isNewerVersion(latestClean, APP_VERSION)) return;
-        const assets = Array.isArray(data.assets) ? data.assets : [];
-        const apkAsset = assets.find((a) => /Priwatch\.apk$/i.test(a.name || ''));
-        if (!apkAsset?.browser_download_url) return;
         setUpdate({
           latestVersion: latestClean,
           currentVersion: APP_VERSION.replace(/^v/i, ''),
-          downloadUrl: apkAsset.browser_download_url,
+          downloadUrl: DOWNLOAD_PORTAL_URL,
           sizeMb:
-            apkAsset.size && apkAsset.size > 0
-              ? `${(apkAsset.size / (1024 * 1024)).toFixed(1)} MB`
+            data.androidSizeBytes && data.androidSizeBytes > 0
+              ? `${(data.androidSizeBytes / (1024 * 1024)).toFixed(1)} MB`
               : null,
         });
       })

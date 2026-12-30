@@ -96,8 +96,17 @@ export const config = {
     ? Number(process.env.MAX_PARTICIPANTS_SFU || 50)
     : Number(process.env.MAX_PARTICIPANTS_P2P || 8),
   downloadGate: {
-    enabled: Boolean(process.env.DOWNLOAD_USERNAME?.trim() && process.env.DOWNLOAD_PASSWORD),
+    enabled: Boolean(
+      process.env.DOWNLOAD_USERNAME?.trim() &&
+        (process.env.DOWNLOAD_PASSWORD || process.env.DOWNLOAD_PASSWORD_HASH?.trim())
+    ),
     username: process.env.DOWNLOAD_USERNAME?.trim() || '',
     password: process.env.DOWNLOAD_PASSWORD || '',
+    passwordHash: process.env.DOWNLOAD_PASSWORD_HASH?.trim() || '',
+    tokenSecret: process.env.DOWNLOAD_TOKEN_SECRET?.trim() || '',
   },
+  githubRepo: (process.env.GITHUB_REPO?.trim() || 'asseesahamed-dev/Priwatch')
+    .replace(/^https?:\/\/github\.com\//i, '')
+    .replace(/\/+$/, ''),
+  githubReleaseToken: process.env.GITHUB_RELEASE_TOKEN?.trim() || '',
 };

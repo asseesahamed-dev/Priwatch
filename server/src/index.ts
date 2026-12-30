@@ -67,6 +67,152 @@ function timingSafeTextEqual(a: string, b: string): boolean {
   return crypto.timingSafeEqual(digestA, digestB);
 }
 
+function getDownloadSigningKey(): Buffer {
+  const seed =
+    config.downloadGate.tokenSecret ||
+    config.livekit.apiSecret ||
+    config.downloadGate.passwordHash ||
+    config.downloadGate.password ||
+    'priwatch-fallback-ephemeral';
+  return crypto.createHash('sha256').update(`priwatch-dl-v1:${seed}`, 'utf8').digest();
+}
+
+function createDownloadToken(ttlSec = 900): string {
+  const exp = Math.floor(Date.now() / 1000) + ttlSec;
+  const nonce = crypto.randomBytes(12).toString('hex');
+  const payload = `${exp}.${nonce}`;
+  const sig = crypto
+    .createHmac('sha256', getDownloadSigningKey())
+    .update(payload)
+    .digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+function verifyDownloadToken(raw: string | undefined): boolean {
+  if (!raw || typeof raw !== 'string') return false;
+  const parts = raw.trim().split('.');
+  if (parts.length !== 3) return false;
+  const [expStr, nonce, sig] = parts;
+  const exp = Number(expStr);
+  if (!Number.isFinite(exp) || exp < Math.floor(Date.now() / 1000)) return false;
+  if (!/^[a-f0-9]{24}$/.test(nonce)) return false;
+  const payload = `${expStr}.${nonce}`;
+  const expected = crypto
+    .createHmac('sha256', getDownloadSigningKey())
+    .update(payload)
+    .digest('base64url');
+  return timingSafeTextEqual(sig, expected);
+}
+
+function verifyDownloadPassword(input: string): boolean {
+  // Prefer scrypt hash ("saltHex:hashHex") when DOWNLOAD_PASSWORD_HASH is configured
+  if (config.downloadGate.passwordHash) {
+    const parts = config.downloadGate.passwordHash.split(':');
+    if (parts.length === 2) {
+      const [saltHex, hashHex] = parts;
+      try {
+        const expected = Buffer.from(hashHex, 'hex');
+        const derived = crypto.scryptSync(input, saltHex, expected.length);
+        if (derived.length === expected.length && crypto.timingSafeEqual(derived, expected)) {
+          return true;
+        }
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
+  return timingSafeTextEqual(input, config.downloadGate.password);
+}
+
+interface CachedReleaseInfo {
+  fetchedAt: number;
+  version: string;
+  windowsVersion: string;
+  androidVersion: string;
+  windowsAssetId: number | null;
+  androidAssetId: number | null;
+  windowsSizeBytes: number | null;
+  androidSizeBytes: number | null;
+}
+
+let releaseCache: CachedReleaseInfo | null = null;
+
+function githubApiHeaders(accept = 'application/vnd.github+json'): Record<string, string> {
+  const headers: Record<string, string> = {
+    Accept: accept,
+    'User-Agent': 'Priwatch-Backend/1.0',
+    'X-GitHub-Api-Version': '2022-11-28',
+  };
+  if (config.githubReleaseToken) {
+    headers.Authorization = `Bearer ${config.githubReleaseToken}`;
+  }
+  return headers;
+}
+
+async function fetchLatestReleaseInfo(force = false): Promise<CachedReleaseInfo | null> {
+  if (!config.githubRepo) return null;
+  if (!force && releaseCache && Date.now() - releaseCache.fetchedAt < 60_000) {
+    return releaseCache;
+  }
+  type GhAsset = { id?: number; name?: string; size?: number };
+  type GhRelease = { tag_name?: string; draft?: boolean; prerelease?: boolean; assets?: GhAsset[] };
+
+  const res = await fetch(
+    `https://api.github.com/repos/${config.githubRepo}/releases?per_page=5`,
+    { headers: githubApiHeaders() }
+  );
+  if (!res.ok) {
+    return releaseCache;
+  }
+  const releases = (await res.json()) as GhRelease[];
+  if (!Array.isArray(releases)) return releaseCache;
+  const published = releases.filter((r) => !r.draft && !r.prerelease);
+  if (published.length === 0) return releaseCache;
+
+  let windowsAssetId: number | null = null;
+  let windowsSizeBytes: number | null = null;
+  let windowsVersion = '';
+  let androidAssetId: number | null = null;
+  let androidSizeBytes: number | null = null;
+  let androidVersion = '';
+
+  for (const rel of published) {
+    const ver = (rel.tag_name || '').trim().replace(/^v/i, '');
+    const assets = Array.isArray(rel.assets) ? rel.assets : [];
+    if (windowsAssetId === null) {
+      const win = assets.find((a) => /Priwatch-Setup\.exe$/i.test(a.name || '') && typeof a.id === 'number');
+      if (win && typeof win.id === 'number') {
+        windowsAssetId = win.id;
+        windowsSizeBytes = typeof win.size === 'number' ? win.size : null;
+        windowsVersion = ver;
+      }
+    }
+    if (androidAssetId === null) {
+      const apk = assets.find((a) => /Priwatch\.apk$/i.test(a.name || '') && typeof a.id === 'number');
+      if (apk && typeof apk.id === 'number') {
+        androidAssetId = apk.id;
+        androidSizeBytes = typeof apk.size === 'number' ? apk.size : null;
+        androidVersion = ver;
+      }
+    }
+    if (windowsAssetId !== null && androidAssetId !== null) break;
+  }
+
+  const topVersion = (published[0]?.tag_name || windowsVersion || androidVersion).trim().replace(/^v/i, '');
+  releaseCache = {
+    fetchedAt: Date.now(),
+    version: topVersion,
+    windowsVersion: windowsVersion || topVersion,
+    androidVersion: androidVersion || topVersion,
+    windowsAssetId,
+    androidAssetId,
+    windowsSizeBytes,
+    androidSizeBytes,
+  };
+  return releaseCache;
+}
+
 const NATIVE_APP_ORIGINS = new Set([
   'http://tauri.localhost',
   'https://tauri.localhost',
@@ -199,12 +345,122 @@ async function main() {
       return;
     }
     const userOk = timingSafeTextEqual(parsed.data.username, config.downloadGate.username);
-    const passOk = timingSafeTextEqual(parsed.data.password, config.downloadGate.password);
+    const passOk = verifyDownloadPassword(parsed.data.password);
     if (!userOk || !passOk) {
       res.status(401).json({ error: 'Incorrect username or password.' });
       return;
     }
-    res.json({ ok: true });
+    const expiresInSec = 900;
+    const token = createDownloadToken(expiresInSec);
+    res.json({ ok: true, token, expiresInSec });
+  });
+
+  // Safe public version metadata ONLY (no download URLs or tokens leaked) — works on private GitHub repos!
+  app.get('/api/releases/latest', async (_req, res) => {
+    try {
+      const info = await fetchLatestReleaseInfo();
+      if (!info) {
+        res.status(503).json({ error: 'Release metadata temporarily unavailable.' });
+        return;
+      }
+      res.json({
+        version: info.version,
+        windowsVersion: info.windowsVersion,
+        androidVersion: info.androidVersion,
+        windowsSizeBytes: info.windowsSizeBytes,
+        androidSizeBytes: info.androidSizeBytes,
+      });
+    } catch {
+      res.status(503).json({ error: 'Release metadata temporarily unavailable.' });
+    }
+  });
+
+  const extractDownloadToken = (req: express.Request): string | undefined => {
+    const auth = req.headers.authorization;
+    if (auth && /^Bearer\s+/i.test(auth)) return auth.replace(/^Bearer\s+/i, '').trim();
+    const q = req.query.token;
+    return typeof q === 'string' ? q.trim() : undefined;
+  };
+
+  app.get('/api/download/releases', async (req, res) => {
+    const token = extractDownloadToken(req);
+    if (!verifyDownloadToken(token)) {
+      res.status(401).json({ error: 'Session expired. Please sign in again to download.' });
+      return;
+    }
+    try {
+      const info = await fetchLatestReleaseInfo();
+      if (!info) {
+        res.status(503).json({ error: 'No published releases found. Check GITHUB_RELEASE_TOKEN on Render.' });
+        return;
+      }
+      const encToken = encodeURIComponent(token!);
+      const base = `${req.protocol}://${req.get('host')}`;
+      res.json({
+        version: info.version,
+        windowsVersion: info.windowsVersion,
+        androidVersion: info.androidVersion,
+        windowsSizeBytes: info.windowsSizeBytes,
+        androidSizeBytes: info.androidSizeBytes,
+        windowsUrl: info.windowsAssetId ? `${base}/api/download/asset/windows?token=${encToken}` : null,
+        androidUrl: info.androidAssetId ? `${base}/api/download/asset/android?token=${encToken}` : null,
+      });
+    } catch {
+      res.status(503).json({ error: 'Could not load release info from GitHub.' });
+    }
+  });
+
+  app.get('/api/download/asset/:platform', async (req, res) => {
+    const token = extractDownloadToken(req);
+    if (!verifyDownloadToken(token)) {
+      res.status(401).send('Unauthorized or expired download link. Please sign in again.');
+      return;
+    }
+    const platform = req.params.platform;
+    if (platform !== 'windows' && platform !== 'android') {
+      res.status(404).send('Unknown installer platform.');
+      return;
+    }
+    try {
+      const info = await fetchLatestReleaseInfo();
+      const assetId = platform === 'windows' ? info?.windowsAssetId : info?.androidAssetId;
+      const filename = platform === 'windows' ? 'Priwatch-Setup.exe' : 'Priwatch.apk';
+      if (!assetId) {
+        res.status(404).send('Installer asset not found.');
+        return;
+      }
+      const ghRes = await fetch(
+        `https://api.github.com/repos/${config.githubRepo}/releases/assets/${assetId}`,
+        {
+          headers: githubApiHeaders('application/octet-stream'),
+          redirect: 'manual',
+        }
+      );
+      // GitHub returns 302 to a short-lived signed CDN URL — zero Render bandwidth & zero token leaked!
+      const location = ghRes.headers.get('location');
+      if (location && ghRes.status >= 300 && ghRes.status < 400) {
+        res.redirect(302, location);
+        return;
+      }
+      if (!ghRes.ok || !ghRes.body) {
+        res.status(502).send('Failed to fetch installer from GitHub Releases.');
+        return;
+      }
+      res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+      res.setHeader(
+        'Content-Type',
+        platform === 'windows' ? 'application/vnd.microsoft.portable-executable' : 'application/vnd.android.package-archive'
+      );
+      const reader = ghRes.body.getReader();
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        res.write(Buffer.from(value));
+      }
+      res.end();
+    } catch {
+      res.status(502).send('Download proxy failed. Please try again.');
+    }
   });
 
   app.get('/api/health', async (_req, res) => {
