@@ -1,5 +1,6 @@
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { SessionProvider } from './context/SessionContext';
+import { UpdateBanner } from './components/UpdateBanner';
 import { CreateRoomPage } from './pages/CreateRoomPage';
 import { DownloadPage } from './pages/DownloadPage';
 import { JoinRoomPage } from './pages/JoinRoomPage';
@@ -32,6 +33,7 @@ export default function App() {
           <Route path="/closed" element={<RoomClosedPage />} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
+        <UpdateBanner />
       </BrowserRouter>
     </SessionProvider>
   );

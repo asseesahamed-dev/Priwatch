@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
+import { UpdateBanner } from './src/components/UpdateBanner';
 import { CreateRoomScreen } from './src/screens/CreateRoomScreen';
 import { JoinRoomScreen } from './src/screens/JoinRoomScreen';
 import { LandingScreen } from './src/screens/LandingScreen';
@@ -61,6 +62,8 @@ export default function App() {
             onHome={() => setRoute({ name: 'landing' })}
           />
         )}
+
+        <UpdateBanner />
       </SafeAreaView>
     </SafeAreaProvider>
   );

@@ -17,7 +17,7 @@ function normalizeHttpsUrl(raw: string | undefined): string | null {
   }
 }
 
-const version = ((import.meta.env.VITE_APP_VERSION as string | undefined)?.trim() || '1.1.5').replace(
+const version = ((import.meta.env.VITE_APP_VERSION as string | undefined)?.trim() || '1.1.6').replace(
   /^v/i,
   ''
 );
