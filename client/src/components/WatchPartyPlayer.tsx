@@ -205,6 +205,8 @@ export function WatchPartyPlayer({
   const seekTrackRef = useRef<HTMLDivElement | null>(null);
   const seekBaseOffsetSecRef = useRef(0);
   const currentTimeRef = useRef(0);
+  const probedDurationSecRef = useRef(0);
+  const desktopStreamModeRef = useRef<'direct' | 'remux' | 'transcode' | null>(null);
   const pendingSeekTargetRef = useRef<number | null>(null);
   const seekLockTimerRef = useRef<number | null>(null);
   const seekRequestIdRef = useRef(0);
@@ -312,6 +314,8 @@ export function WatchPartyPlayer({
       setIsDesktopLocalStream(false);
       setDesktopFilePath(null);
       setDesktopStreamMode(null);
+      desktopStreamModeRef.current = null;
+      probedDurationSecRef.current = 0;
       setSeekBaseOffsetSec(0);
       seekBaseOffsetSecRef.current = 0;
       pendingSeekTargetRef.current = null;
@@ -833,16 +837,22 @@ export function WatchPartyPlayer({
     const timer = window.setInterval(() => {
       const el = videoRef.current;
       if (!el || el.paused) return;
+      const mode = desktopStreamModeRef.current;
+      const elDur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : 0;
+      const resolvedDur =
+        (mode === 'remux' || mode === 'transcode') && probedDurationSecRef.current > 0
+          ? probedDurationSecRef.current
+          : Math.max(probedDurationSecRef.current, duration, elDur);
       onControl({
         action: 'heartbeat',
-        currentTime: seekBaseOffsetSec + el.currentTime,
-        durationSec: duration > 0 ? duration : (Number.isFinite(el.duration) && el.duration > 0 ? el.duration : undefined),
+        currentTime: seekBaseOffsetSecRef.current + el.currentTime,
+        durationSec: resolvedDur > 0 ? resolvedDur : undefined,
         playbackRate: el.playbackRate,
         isPlaying: true,
       });
     }, 3000);
     return () => window.clearInterval(timer);
-  }, [isHost, watchParty?.active, onControl, seekBaseOffsetSec, duration]);
+  }, [isHost, watchParty?.active, onControl, duration]);
 
   // Unused legacy ref removed in favor of PipPreviewVideo mount-safe binding
   void pipVideoRef;
@@ -863,6 +873,10 @@ export function WatchPartyPlayer({
   useEffect(() => {
     seekBaseOffsetSecRef.current = seekBaseOffsetSec;
   }, [seekBaseOffsetSec]);
+
+  useEffect(() => {
+    desktopStreamModeRef.current = desktopStreamMode;
+  }, [desktopStreamMode]);
 
   useEffect(() => {
     currentTimeRef.current = currentTime;
@@ -946,9 +960,16 @@ export function WatchPartyPlayer({
   }, []);
 
   const getEffectiveDuration = useCallback((): number => {
+    const mode = desktopStreamModeRef.current;
+    // Live FFmpeg remux/transcode pipes emit fragmented MP4 where <video>.duration only reports
+    // the latest 1–2s buffered fragment! Always prefer ffprobe's authoritative full movie duration.
+    if ((mode === 'remux' || mode === 'transcode') && probedDurationSecRef.current > 0) {
+      return probedDurationSecRef.current;
+    }
     const el = videoRef.current;
-    if (duration > 0) return duration;
-    if (el && Number.isFinite(el.duration) && el.duration > 0) return el.duration;
+    const elDur = el && Number.isFinite(el.duration) && el.duration > 0 ? el.duration : 0;
+    const known = Math.max(probedDurationSecRef.current, duration, elDur);
+    if (known > 0) return known;
     if (el && el.seekable && el.seekable.length > 0) {
       const end = el.seekable.end(el.seekable.length - 1);
       if (Number.isFinite(end) && end > 0) return end;
@@ -968,6 +989,9 @@ export function WatchPartyPlayer({
     const cleaned = urlInput.trim();
     if (!cleaned) return;
     onStopMovieStream();
+    probedDurationSecRef.current = 0;
+    desktopStreamModeRef.current = null;
+    setDuration(0);
     setVideoError(null);
     onSetSource({
       sourceType: 'url',
@@ -992,13 +1016,17 @@ export function WatchPartyPlayer({
       const info = await startNativeSmartMovieStream(filePath, 0);
       setDesktopFilePath(filePath);
       setDesktopStreamMode(info.mode);
+      desktopStreamModeRef.current = info.mode;
       setSeekBaseOffsetSec(0);
       seekBaseOffsetSecRef.current = 0;
       pendingSeekTargetRef.current = null;
       isSeekingRef.current = false;
+      probedDurationSecRef.current = info.durationSec > 0 ? info.durationSec : 0;
       if (info.durationSec > 0) {
         setDuration(info.durationSec);
         onHostDurationDetected?.(info.durationSec);
+      } else {
+        setDuration(0);
       }
       onHostDesktopMovieSelected?.(filePath, info.fileName);
       setLocalFileUrl(info.url);
@@ -1054,6 +1082,10 @@ export function WatchPartyPlayer({
     localObjectUrlRef.current = objUrl;
     setLocalFileUrl(objUrl);
     setIsDesktopLocalStream(false);
+    setDesktopStreamMode(null);
+    desktopStreamModeRef.current = null;
+    probedDurationSecRef.current = 0;
+    setDuration(0);
     setHasFirstFrame(false);
     capturedStreamRef.current = null;
     capturedSourceUrlRef.current = '';
@@ -1080,6 +1112,7 @@ export function WatchPartyPlayer({
   const handleHostPlayPause = () => {
     const el = videoRef.current;
     if (!el || !isHost) return;
+    const resolvedDur = getEffectiveDuration();
     if (el.paused) {
       void el
         .play()
@@ -1089,8 +1122,8 @@ export function WatchPartyPlayer({
         .catch(() => {});
       onControl({
         action: 'play',
-        currentTime: seekBaseOffsetSec + el.currentTime,
-        durationSec: duration > 0 ? duration : (Number.isFinite(el.duration) && el.duration > 0 ? el.duration : undefined),
+        currentTime: seekBaseOffsetSecRef.current + el.currentTime,
+        durationSec: resolvedDur > 0 ? resolvedDur : undefined,
         playbackRate: el.playbackRate,
         isPlaying: true,
       });
@@ -1098,8 +1131,8 @@ export function WatchPartyPlayer({
       el.pause();
       onControl({
         action: 'pause',
-        currentTime: seekBaseOffsetSec + el.currentTime,
-        durationSec: duration > 0 ? duration : (Number.isFinite(el.duration) && el.duration > 0 ? el.duration : undefined),
+        currentTime: seekBaseOffsetSecRef.current + el.currentTime,
+        durationSec: resolvedDur > 0 ? resolvedDur : undefined,
         playbackRate: el.playbackRate,
         isPlaying: false,
       });
@@ -1132,11 +1165,16 @@ export function WatchPartyPlayer({
           setSeekBaseOffsetSec(clamped);
           setCurrentTime(clamped);
           currentTimeRef.current = clamped;
+          if (info.durationSec > probedDurationSecRef.current) {
+            probedDurationSecRef.current = info.durationSec;
+            setDuration(info.durationSec);
+          }
+          const finalDur = getEffectiveDuration() || info.durationSec || 0;
           setLocalFileUrl(info.url);
           onControl({
             action: 'seek',
             currentTime: clamped,
-            durationSec: totalDur > 0 ? totalDur : info.durationSec || undefined,
+            durationSec: finalDur > 0 ? finalDur : undefined,
             playbackRate: el.playbackRate,
             isPlaying: true,
           });
@@ -1313,10 +1351,11 @@ export function WatchPartyPlayer({
     if (!el || !isHost) return;
     el.playbackRate = rate;
     setPlaybackRate(rate);
+    const resolvedDur = getEffectiveDuration();
     onControl({
       action: 'rate',
-      currentTime: el.currentTime,
-      durationSec: Number.isFinite(el.duration) && el.duration > 0 ? el.duration : undefined,
+      currentTime: seekBaseOffsetSecRef.current + el.currentTime,
+      durationSec: resolvedDur > 0 ? resolvedDur : undefined,
       playbackRate: rate,
       isPlaying: !el.paused,
     });
@@ -1639,10 +1678,22 @@ export function WatchPartyPlayer({
           onLoadedMetadata={(e) => {
             const el = e.currentTarget;
             updateResolution();
-            const dur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : 0;
-            if (dur > 0) {
-              setDuration(dur);
-              if (isHost) onHostDurationDetected?.(dur);
+            const elDur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : 0;
+            const mode = desktopStreamModeRef.current;
+            // CRITICAL: For FFmpeg fragmented MP4 pipes (remux/transcode), <video>.duration only
+            // reports the first 1–2s fragment! NEVER overwrite ffprobe's real full movie duration.
+            let resolvedDur = probedDurationSecRef.current;
+            if (mode !== 'remux' && mode !== 'transcode') {
+              if (elDur > resolvedDur) {
+                resolvedDur = elDur;
+                probedDurationSecRef.current = elDur;
+              }
+            } else if (resolvedDur <= 0 && elDur > 0) {
+              resolvedDur = elDur;
+            }
+            if (resolvedDur > 0) {
+              setDuration(resolvedDur);
+              if (isHost) onHostDurationDetected?.(resolvedDur);
             }
             setVideoError(null);
 
@@ -1652,7 +1703,7 @@ export function WatchPartyPlayer({
               onControl({
                 action: 'play',
                 currentTime: startOffset,
-                durationSec: dur > 0 ? dur : (duration > 0 ? duration : undefined),
+                durationSec: resolvedDur > 0 ? resolvedDur : undefined,
                 playbackRate: el.playbackRate,
                 isPlaying: true,
               });
@@ -1675,6 +1726,21 @@ export function WatchPartyPlayer({
               } catch {
                 // noop
               }
+            }
+          }}
+          onDurationChange={(e) => {
+            const mode = desktopStreamModeRef.current;
+            // Ignore fragmented MP4 pipe duration ticks (1s/2s) when ffprobe gave us the real full duration
+            if ((mode === 'remux' || mode === 'transcode') && probedDurationSecRef.current > 0) {
+              return;
+            }
+            const elDur = Number.isFinite(e.currentTarget.duration) && e.currentTarget.duration > 0
+              ? e.currentTarget.duration
+              : 0;
+            if (elDur > probedDurationSecRef.current) {
+              probedDurationSecRef.current = elDur;
+              setDuration(elDur);
+              if (isHost) onHostDurationDetected?.(elDur);
             }
           }}
           onLoadedData={(e) => {

@@ -861,6 +861,68 @@ struct SmartMovieStreamInfo {
     start_time_sec: f64,
 }
 
+fn parse_duration_text(raw: &str) -> Option<f64> {
+    let s = raw.trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("N/A") {
+        return None;
+    }
+    if let Ok(val) = s.parse::<f64>() {
+        if val.is_finite() && val > 0.0 {
+            return Some(val);
+        }
+    }
+    // Parse MKV/WebM tag durations like "02:25:10.528000000"
+    let parts: Vec<&str> = s.split(':').collect();
+    if parts.len() == 3 {
+        let h = parts[0].trim().parse::<f64>().ok()?;
+        let m = parts[1].trim().parse::<f64>().ok()?;
+        let sec = parts[2].trim().parse::<f64>().ok()?;
+        let total = h * 3600.0 + m * 60.0 + sec;
+        if total.is_finite() && total > 0.0 {
+            return Some(total);
+        }
+    }
+    None
+}
+
+fn parse_ffprobe_duration(parsed: &serde_json::Value) -> f64 {
+    if let Some(d) = parsed
+        .get("format")
+        .and_then(|f| f.get("duration"))
+        .and_then(|v| v.as_str())
+        .and_then(parse_duration_text)
+    {
+        return d;
+    }
+    let mut best = 0.0f64;
+    if let Some(tags) = parsed.get("format").and_then(|f| f.get("tags")).and_then(|t| t.as_object()) {
+        for (k, v) in tags {
+            if k.eq_ignore_ascii_case("duration") {
+                if let Some(d) = v.as_str().and_then(parse_duration_text) {
+                    best = best.max(d);
+                }
+            }
+        }
+    }
+    if let Some(streams) = parsed.get("streams").and_then(|v| v.as_array()) {
+        for s in streams {
+            if let Some(d) = s.get("duration").and_then(|v| v.as_str()).and_then(parse_duration_text) {
+                best = best.max(d);
+            }
+            if let Some(tags) = s.get("tags").and_then(|t| t.as_object()) {
+                for (k, v) in tags {
+                    if k.to_ascii_lowercase().starts_with("duration") {
+                        if let Some(d) = v.as_str().and_then(parse_duration_text) {
+                            best = best.max(d);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
 fn probe_codecs_quick(
     app: &tauri::AppHandle,
     input_path: &str,
@@ -916,12 +978,7 @@ fn probe_codecs_quick(
             _ => {}
         }
     }
-    let duration_sec = parsed
-        .get("format")
-        .and_then(|f| f.get("duration"))
-        .and_then(|v| v.as_str())
-        .and_then(|s| s.parse::<f64>().ok())
-        .unwrap_or(0.0);
+    let duration_sec = parse_ffprobe_duration(&parsed);
 
     Some((v_codec, pix_fmt, a_codec, a_channels, height, duration_sec))
 }
@@ -980,6 +1037,8 @@ fn spawn_ffmpeg_pipe(
         ]);
     }
     cmd.args([
+        "-avoid_negative_ts",
+        "make_zero",
         "-movflags",
         "frag_keyframe+empty_moov+default_base_moof",
         "-f",
