@@ -528,11 +528,19 @@ export function WatchPartyPlayer({
 
     const currentSrc = el.currentSrc || el.src || '';
     const existing = capturedStreamRef.current;
-    // Reuse the existing captured MediaStream for the same movie source instead of allocating a new sink every play/pause!
+    // Reuse the existing captured MediaStream only when its video (and audio, if present) tracks are still live!
+    const existingHasLiveVideo = Boolean(
+      existing && existing.getVideoTracks().some((t) => t.readyState === 'live')
+    );
+    const existingAudioTracks = existing?.getAudioTracks() || [];
+    const existingAudioHealthy =
+      existingAudioTracks.length === 0 ||
+      existingAudioTracks.some((t) => t.readyState === 'live');
     if (
       existing &&
       capturedSourceUrlRef.current === currentSrc &&
-      existing.getVideoTracks().some((t) => t.readyState !== 'ended')
+      existingHasLiveVideo &&
+      existingAudioHealthy
     ) {
       if (audioCtxRef.current?.state === 'suspended') {
         void audioCtxRef.current.resume().catch(() => {});

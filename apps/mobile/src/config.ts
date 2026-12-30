@@ -1,7 +1,7 @@
 const raw = (process.env.EXPO_PUBLIC_SERVER_URL || '').trim();
 export const SERVER_URL = raw.replace(/\/+$/, '');
 
-export const APP_VERSION = (process.env.EXPO_PUBLIC_APP_VERSION || '1.1.6')
+export const APP_VERSION = (process.env.EXPO_PUBLIC_APP_VERSION || '1.1.7')
   .trim()
   .replace(/^v/i, '');
 

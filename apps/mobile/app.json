@@ -2,7 +2,7 @@
   "expo": {
     "name": "Priwatch",
     "slug": "priwatch",
-    "version": "1.1.6",
+    "version": "1.1.7",
     "orientation": "default",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "dark",
@@ -15,7 +15,7 @@
     },
     "android": {
       "package": "app.priwatch.mobile",
-      "versionCode": 10106,
+      "versionCode": 10107,
       "adaptiveIcon": {
         "foregroundImage": "./assets/icon.png",
         "backgroundColor": "#090d16"
