@@ -2,7 +2,6 @@ import { useCallback, useEffect, useRef, useState, type ChangeEvent, type FormEv
 import {
   BUFFER_MODE_LIST,
   computeSyncAction,
-  formatClock,
   getAllowedQualityTiers,
   type BufferMode,
   type ConcreteQualityTier,
@@ -39,6 +38,67 @@ type CapturableVideoElement = HTMLVideoElement & {
   captureStream?: (frameRate?: number) => MediaStream;
   mozCaptureStream?: (frameRate?: number) => MediaStream;
 };
+
+function formatFullClock(sec: number): string {
+  if (!Number.isFinite(sec) || sec < 0) return '00:00:00';
+  const total = Math.floor(sec);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(h)}:${pad(m)}:${pad(s)}`;
+}
+
+function parseJumpTimeInput(raw: string): number | null {
+  const cleaned = raw.trim();
+  if (!cleaned) return null;
+  if (/^\d+(\.\d+)?$/.test(cleaned)) {
+    const secs = Number(cleaned);
+    return Number.isFinite(secs) && secs >= 0 ? secs : null;
+  }
+  const parts = cleaned.split(':').map((p) => Number(p.trim()));
+  if (parts.some((n) => !Number.isFinite(n) || n < 0)) return null;
+  if (parts.length === 2) {
+    return parts[0] * 60 + parts[1];
+  }
+  if (parts.length === 3) {
+    return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  }
+  return null;
+}
+
+function PipPreviewVideo({ stream }: { stream: MediaStream }) {
+  const ref = useRef<HTMLVideoElement | null>(null);
+
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const attach = () => {
+      if (el.srcObject !== stream) {
+        el.srcObject = stream;
+      }
+      el.muted = true;
+      void el.play().catch(() => {});
+    };
+    attach();
+    stream.addEventListener('addtrack', attach);
+    stream.addEventListener('removetrack', attach);
+    return () => {
+      stream.removeEventListener('addtrack', attach);
+      stream.removeEventListener('removetrack', attach);
+    };
+  }, [stream]);
+
+  return (
+    <video
+      ref={ref}
+      autoPlay
+      playsInline
+      muted
+      className="h-full w-full object-cover"
+    />
+  );
+}
 
 interface WatchPartyPlayerProps {
   watchParty: WatchPartyState | null;
@@ -186,6 +246,8 @@ export function WatchPartyPlayer({
   const [isDraggingSeek, setIsDraggingSeek] = useState(false);
   const [hoverTime, setHoverTime] = useState<number | null>(null);
   const [hoverPct, setHoverPct] = useState(0);
+  const [jumpOpen, setJumpOpen] = useState(false);
+  const [jumpInput, setJumpInput] = useState('');
   const [syncBadge, setSyncBadge] = useState<{ status: SyncStatus; driftMs: number }>({
     status: 'synced',
     driftMs: 0,
@@ -782,18 +844,8 @@ export function WatchPartyPlayer({
     return () => window.clearInterval(timer);
   }, [isHost, watchParty?.active, onControl, seekBaseOffsetSec, duration]);
 
-  // Attach fullscreen bottom-right participant PiP video stream (strictly muted to prevent echo)
-  useEffect(() => {
-    const el = pipVideoRef.current;
-    if (!el) return;
-    if (el.srcObject !== pipStream) {
-      el.srcObject = pipStream || null;
-    }
-    if (pipStream) {
-      el.muted = true;
-      void el.play().catch(() => {});
-    }
-  }, [pipStream, isFullscreen, pipDismissed]);
+  // Unused legacy ref removed in favor of PipPreviewVideo mount-safe binding
+  void pipVideoRef;
 
   // Reset PiP dismissed state when exiting fullscreen
   useEffect(() => {
@@ -897,6 +949,10 @@ export function WatchPartyPlayer({
     const el = videoRef.current;
     if (duration > 0) return duration;
     if (el && Number.isFinite(el.duration) && el.duration > 0) return el.duration;
+    if (el && el.seekable && el.seekable.length > 0) {
+      const end = el.seekable.end(el.seekable.length - 1);
+      if (Number.isFinite(end) && end > 0) return end;
+    }
     if (watchParty?.durationSec && watchParty.durationSec > 0) return watchParty.durationSec;
     return 0;
   }, [duration, watchParty?.durationSec]);
@@ -1660,7 +1716,7 @@ export function WatchPartyPlayer({
               if (isBuffering) setIsBuffering(false);
             }
             if (!isViewerLiveStream && !isSeekingRef.current) {
-              const adjusted = seekBaseOffsetSec + e.currentTarget.currentTime;
+              const adjusted = seekBaseOffsetSecRef.current + e.currentTarget.currentTime;
               setCurrentTime(adjusted);
               if (isHost) onHostTimeUpdateNotify?.(adjusted, !e.currentTarget.paused);
             }
@@ -1803,17 +1859,15 @@ export function WatchPartyPlayer({
           </button>
         )}
 
-        {/* Fullscreen bottom-right ~5cm x 5cm participant PiP popup with X close button */}
+        {/* Fullscreen bottom-right ~5cm x 5cm host/participant PiP popup with X close button */}
         {isFullscreen && pipName && !pipDismissed && (
-          <div className="absolute bottom-16 right-4 z-30 h-[190px] w-[190px] overflow-hidden rounded-2xl border border-white/20 bg-[#0d1322]/95 shadow-2xl">
-            {pipCamEnabled && pipStream && pipStream.getVideoTracks().some((t) => t.readyState === 'live') ? (
-              <video
-                ref={pipVideoRef}
-                autoPlay
-                playsInline
-                muted
-                className="h-full w-full object-cover"
-              />
+          <div
+            className={`absolute right-4 z-40 h-[190px] w-[190px] overflow-hidden rounded-2xl border border-white/25 bg-[#0d1322]/95 shadow-2xl transition-all duration-300 ${
+              controlsVisible ? 'bottom-28' : 'bottom-5'
+            }`}
+          >
+            {pipStream && pipStream.getVideoTracks().some((t) => t.readyState === 'live') ? (
+              <PipPreviewVideo stream={pipStream} />
             ) : (
               <div className="flex h-full w-full items-center justify-center bg-gradient-to-br from-indigo-900 to-slate-900">
                 <span className="flex h-16 w-16 items-center justify-center rounded-full bg-indigo-500/30 text-xl font-bold text-white ring-1 ring-white/20">
@@ -1836,7 +1890,13 @@ export function WatchPartyPlayer({
               <X className="h-4 w-4" />
             </button>
             <div className="pointer-events-none absolute bottom-0 inset-x-0 bg-gradient-to-t from-black/80 to-transparent px-2.5 py-1.5">
-              <p className="truncate text-[11px] font-medium text-white">{pipName}</p>
+              <p className="truncate text-[11px] font-medium text-white">
+                {pipName}
+                {pipCamEnabled === false &&
+                !(pipStream && pipStream.getVideoTracks().some((t) => t.readyState === 'live'))
+                  ? ' · Cam Off'
+                  : ''}
+              </p>
             </div>
           </div>
         )}
@@ -1845,7 +1905,9 @@ export function WatchPartyPlayer({
           <button
             type="button"
             onClick={() => setPipDismissed(false)}
-            className="absolute bottom-16 right-4 z-30 rounded-full border border-white/15 bg-black/75 px-3 py-1.5 text-[11px] font-medium text-slate-100 hover:bg-indigo-600 transition cursor-pointer"
+            className={`absolute right-4 z-40 rounded-full border border-white/15 bg-black/80 px-3 py-1.5 text-[11px] font-medium text-slate-100 hover:bg-indigo-600 transition-all duration-300 cursor-pointer ${
+              controlsVisible ? 'bottom-28' : 'bottom-5'
+            }`}
           >
             Show {pipName}
           </button>
@@ -1886,12 +1948,8 @@ export function WatchPartyPlayer({
           controlsVisible ? 'opacity-100' : 'opacity-0 pointer-events-none'
         }`}
       >
-        {/* Top Row: Full-Width Draggable Video Progress Bar */}
-        <div className="mb-1.5 flex items-center gap-2.5">
-          <span className="w-12 shrink-0 text-right font-mono text-[11px] text-slate-200 tabular-nums drop-shadow">
-            {formatClock(currentTime)}
-          </span>
-
+        {/* Top Row: Modern Full-Width Video Timeline Seek Bar (Ash/Grey unplayed, Red played, Draggable Handle) */}
+        <div className="mb-1 flex items-center gap-2">
           <div
             ref={seekTrackRef}
             role="slider"
@@ -1908,52 +1966,48 @@ export function WatchPartyPlayer({
             onPointerLeave={() => {
               if (!isDraggingSeekRef.current) setHoverTime(null);
             }}
-            className={`group/seek relative flex h-7 flex-1 items-center select-none touch-none ${
-              isHost ? 'cursor-pointer' : 'cursor-default opacity-85'
+            className={`group/seek relative flex h-8 flex-1 items-center select-none touch-none ${
+              isHost ? 'cursor-pointer' : 'cursor-default opacity-90'
             }`}
           >
-            {/* Floating hover/drag timestamp preview */}
+            {/* Floating hover/drag timestamp preview pill (clamped so edges never clip) */}
             {isHost && hoverTime !== null && (
               <div
-                style={{ left: `${hoverPct}%` }}
-                className="pointer-events-none absolute -top-7 -translate-x-1/2 rounded-md border border-white/15 bg-black/90 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-white shadow-lg tabular-nums"
+                style={{ left: `${Math.max(4, Math.min(96, hoverPct))}%` }}
+                className="pointer-events-none absolute -top-7 -translate-x-1/2 rounded-md border border-white/20 bg-black/95 px-2 py-0.5 font-mono text-[11px] font-semibold text-white shadow-xl tabular-nums"
               >
-                {formatClock(hoverTime)}
+                {formatFullClock(hoverTime)}
               </div>
             )}
 
-            {/* Track background */}
-            <div className="relative h-1.5 w-full overflow-hidden rounded-full bg-white/25 transition-all group-hover/seek:h-2">
+            {/* Ash/grey unplayed track */}
+            <div className="relative h-1.5 w-full overflow-hidden rounded-full bg-neutral-500/60 transition-all group-hover/seek:h-2">
               {/* Viewer pre-buffered ahead segment */}
               {!isHost && bufferActive && bufferedPct > progressPct && (
                 <div
                   style={{ width: `${bufferedPct}%` }}
-                  className="absolute inset-y-0 left-0 rounded-full bg-sky-300/45"
+                  className="absolute inset-y-0 left-0 rounded-full bg-neutral-300/60"
                 />
               )}
-              {/* Played progress fill */}
+              {/* High-contrast red played portion */}
               <div
                 style={{ width: `${progressPct}%` }}
-                className="absolute inset-y-0 left-0 rounded-full bg-gradient-to-r from-indigo-500 to-violet-400"
+                className="absolute inset-y-0 left-0 rounded-full bg-red-600"
               />
             </div>
 
-            {/* Draggable thumb for host */}
-            {isHost && (
-              <div
-                style={{ left: `${progressPct}%` }}
-                className={`pointer-events-none absolute -translate-x-1/2 rounded-full bg-indigo-400 ring-2 ring-white shadow-lg transition-transform duration-100 ${
-                  isDraggingSeek
-                    ? 'h-4 w-4 scale-110'
+            {/* Small circular draggable scrubber handle */}
+            <div
+              style={{ left: `${progressPct}%` }}
+              className={`pointer-events-none absolute -translate-x-1/2 rounded-full bg-red-500 ring-2 ring-white shadow-lg transition-transform duration-100 ${
+                isHost
+                  ? isDraggingSeek
+                    ? 'h-4 w-4 scale-115'
                     : 'h-3.5 w-3.5 group-hover/seek:scale-125'
-                }`}
-              />
-            )}
+                  : 'h-3 w-3 opacity-85'
+              }`}
+            />
           </div>
-
-          <span className="w-12 shrink-0 font-mono text-[11px] text-slate-300 tabular-nums drop-shadow">
-            {formatClock(effectiveDuration)}
-          </span>
         </div>
 
         {/* Bottom Row: Transport & Player Controls */}
@@ -2017,9 +2071,56 @@ export function WatchPartyPlayer({
                 setLocalVolume(v);
                 if (v > 0) setLocalMuted(false);
               }}
-              className="hidden sm:block w-16 h-1.5 accent-indigo-500 cursor-pointer"
+              className="hidden sm:block w-16 h-1.5 accent-red-500 cursor-pointer"
               aria-label="Movie volume"
             />
+
+            {/* Unified HH:MM:SS / HH:MM:SS readout (host can click to jump straight to any time like 01:00:00!) */}
+            {isHost && jumpOpen ? (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const parsed = parseJumpTimeInput(jumpInput);
+                  if (parsed !== null) {
+                    handleHostSeekCommit(parsed);
+                  }
+                  setJumpOpen(false);
+                }}
+                className="flex items-center gap-1 ml-1"
+              >
+                <input
+                  type="text"
+                  autoFocus
+                  value={jumpInput}
+                  onChange={(e) => setJumpInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape') setJumpOpen(false);
+                  }}
+                  onBlur={() => setJumpOpen(false)}
+                  placeholder="01:00:00"
+                  className="w-20 rounded-md border border-red-500/70 bg-black/85 px-1.5 py-0.5 font-mono text-[11px] text-white outline-none tabular-nums"
+                  aria-label="Jump to timestamp"
+                />
+              </form>
+            ) : (
+              <button
+                type="button"
+                disabled={!isHost}
+                onClick={() => {
+                  if (!isHost) return;
+                  setJumpInput(formatFullClock(currentTime));
+                  setJumpOpen(true);
+                  revealControls();
+                }}
+                title={isHost ? 'Click to jump directly to any timestamp (e.g. 01:00:00)' : 'Current movie timestamp'}
+                className={`ml-1 shrink-0 rounded px-1.5 py-0.5 font-mono text-[11px] sm:text-xs text-slate-100 tabular-nums drop-shadow ${
+                  isHost ? 'hover:bg-white/15 cursor-pointer' : 'cursor-default'
+                }`}
+              >
+                {formatFullClock(currentTime)} <span className="text-neutral-400">/</span>{' '}
+                <span className="text-neutral-300">{formatFullClock(effectiveDuration)}</span>
+              </button>
+            )}
           </div>
 
           <div className="flex items-center gap-1.5">

@@ -6,6 +6,7 @@ import {
   BackHandler,
   Image,
   Modal,
+  PanResponder,
   PermissionsAndroid,
   Platform,
   Pressable,
@@ -73,6 +74,16 @@ function getInitials(name: string): string {
   return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
 }
 
+function formatFullClock(sec: number): string {
+  if (!Number.isFinite(sec) || sec < 0) return '00:00:00';
+  const total = Math.floor(sec);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(h)}:${pad(m)}:${pad(s)}`;
+}
+
 export function RoomScreen({ session, onClosed }: RoomScreenProps) {
   useKeepAwake();
 
@@ -98,6 +109,11 @@ export function RoomScreen({ session, onClosed }: RoomScreenProps) {
   const [showParticipants, setShowParticipants] = useState(false);
   const [showRoomInfo, setShowRoomInfo] = useState(false);
   const [mediaNotice, setMediaNotice] = useState<string | null>(null);
+  const [movieTimeSec, setMovieTimeSec] = useState(0);
+  const [movieDurationSec, setMovieDurationSec] = useState(0);
+  const [isDraggingSeek, setIsDraggingSeek] = useState(false);
+  const [dragSeekSec, setDragSeekSec] = useState(0);
+  const [seekBarWidth, setSeekBarWidth] = useState(0);
 
   // LiveKit remote movie/screen video track & participant camera tracks
   const [remoteMovieTrack, setRemoteMovieTrack] = useState<any>(null);
@@ -113,6 +129,94 @@ export function RoomScreen({ session, onClosed }: RoomScreenProps) {
   const mobileCacheRef = useRef(new MobileEphemeralCache());
   const onClosedRef = useRef(onClosed);
   onClosedRef.current = onClosed;
+  const seekBarWidthRef = useRef(0);
+  const movieDurationRef = useRef(0);
+  const isDraggingSeekRef = useRef(false);
+  const dragSeekSecRef = useRef(0);
+  const isHostRef = useRef(session.isHost);
+  isHostRef.current = session.isHost;
+  const watchPartyRef = useRef<WatchPartyState | null>(null);
+  watchPartyRef.current = watchParty;
+
+  // Keep timeline smoothly synced with host playback on mobile viewers
+  useEffect(() => {
+    if (!watchParty?.active) {
+      setMovieTimeSec(0);
+      setMovieDurationSec(0);
+      movieDurationRef.current = 0;
+      return;
+    }
+    if (watchParty.durationSec && watchParty.durationSec > 0) {
+      setMovieDurationSec(watchParty.durationSec);
+      movieDurationRef.current = watchParty.durationSec;
+    }
+    if (session.isHost && localMovieUri) return;
+    const tick = () => {
+      if (isDraggingSeekRef.current) return;
+      const elapsed = watchParty.isPlaying
+        ? Math.max(0, (Date.now() - watchParty.updatedAt) / 1000) * (watchParty.playbackRate || 1)
+        : 0;
+      const next = watchParty.currentTime + elapsed;
+      const dur = watchParty.durationSec || movieDurationRef.current;
+      setMovieTimeSec(dur > 0 ? Math.min(dur, next) : next);
+    };
+    tick();
+    const t = setInterval(tick, 500);
+    return () => clearInterval(t);
+  }, [watchParty, session.isHost, localMovieUri]);
+
+  const commitMobileHostSeek = useCallback((targetSec: number) => {
+    if (!session.isHost) return;
+    const dur = movieDurationRef.current;
+    const clamped = Math.max(0, dur > 0 ? Math.min(dur, targetSec) : targetSec);
+    setMovieTimeSec(clamped);
+    if (videoRef.current) {
+      void videoRef.current.setPositionAsync(Math.round(clamped * 1000)).catch(() => {});
+    }
+    socketRef.current?.emit('watch-party:control', {
+      action: 'seek',
+      currentTime: clamped,
+      durationSec: dur > 0 ? dur : undefined,
+      playbackRate: watchPartyRef.current?.playbackRate || 1,
+      isPlaying: watchPartyRef.current?.isPlaying ?? true,
+    });
+  }, [session.isHost]);
+
+  const seekPanResponder = useRef(
+    PanResponder.create({
+      onStartShouldSetPanResponder: () => isHostRef.current && movieDurationRef.current > 0,
+      onMoveShouldSetPanResponder: () => isHostRef.current && movieDurationRef.current > 0,
+      onPanResponderGrant: (evt) => {
+        if (!isHostRef.current || movieDurationRef.current <= 0 || seekBarWidthRef.current <= 0) return;
+        isDraggingSeekRef.current = true;
+        setIsDraggingSeek(true);
+        const ratio = Math.max(0, Math.min(1, evt.nativeEvent.locationX / seekBarWidthRef.current));
+        const target = ratio * movieDurationRef.current;
+        dragSeekSecRef.current = target;
+        setDragSeekSec(target);
+        setMovieTimeSec(target);
+      },
+      onPanResponderMove: (evt) => {
+        if (!isDraggingSeekRef.current || movieDurationRef.current <= 0 || seekBarWidthRef.current <= 0) return;
+        const ratio = Math.max(0, Math.min(1, evt.nativeEvent.locationX / seekBarWidthRef.current));
+        const target = ratio * movieDurationRef.current;
+        dragSeekSecRef.current = target;
+        setDragSeekSec(target);
+        setMovieTimeSec(target);
+      },
+      onPanResponderRelease: () => {
+        if (!isDraggingSeekRef.current) return;
+        const finalSec = dragSeekSecRef.current;
+        isDraggingSeekRef.current = false;
+        setIsDraggingSeek(false);
+        commitMobileHostSeek(finalSec);
+      },
+      onPanResponderTerminate: () => {
+        isDraggingSeekRef.current = false;
+        setIsDraggingSeek(false);
+      },
+    })
+  ).current;
 
   const requestAndroidPermissions = useCallback(async () => {
     if (Platform.OS !== 'android') return true;
@@ -557,9 +661,58 @@ export function RoomScreen({ session, onClosed }: RoomScreenProps) {
   }
   const allParticipants = Array.from(mergedParticipantsMap.values());
   const otherParticipants = allParticipants.filter((p) => p.id !== session.participantId);
-  const pipParticipant = otherParticipants[0] || null;
+  // Fullscreen PiP: participants always see the HOST; host sees a camera-active participant first!
+  const hostRemote = otherParticipants.find((p) => p.isHost) || null;
+  const pipParticipant = !session.isHost
+    ? hostRemote || otherParticipants[0] || null
+    : otherParticipants.find(
+        (p) => remoteCamTracks[p.id] && remoteCamTracks[p.id].mediaStreamTrack?.readyState !== 'ended'
+      ) ||
+      otherParticipants[0] ||
+      null;
   const pipTrack = pipParticipant ? remoteCamTracks[pipParticipant.id] : null;
+  const hasLivePipTrack = Boolean(
+    pipTrack && pipTrack.mediaStreamTrack?.readyState !== 'ended'
+  );
   const showMovieStage = Boolean(remoteMovieTrack || watchParty?.active || localMovieUri);
+  const timelineDuration = Math.max(movieDurationSec, watchParty?.durationSec || 0);
+  const timelineCurrent = isDraggingSeek ? dragSeekSec : movieTimeSec;
+  const timelinePct =
+    timelineDuration > 0 ? Math.max(0, Math.min(100, (timelineCurrent / timelineDuration) * 100)) : 0;
+
+  const renderTimelineBar = (overlay: boolean) =>
+    showMovieStage ? (
+      <View style={[styles.timelineWrap, overlay && styles.timelineOverlay]}>
+        {isDraggingSeek && session.isHost && (
+          <View style={[styles.timelinePreviewPill, { left: `${Math.max(8, Math.min(82, timelinePct))}%` }]}>
+            <Text style={styles.timelinePreviewText}>{formatFullClock(dragSeekSec)}</Text>
+          </View>
+        )}
+        <View
+          style={styles.timelineTouch}
+          onLayout={(e) => {
+            const w = e.nativeEvent.layout.width;
+            setSeekBarWidth(w);
+            seekBarWidthRef.current = w;
+          }}
+          {...(session.isHost ? seekPanResponder.panHandlers : {})}
+        >
+          <View style={styles.timelineTrackBg}>
+            <View style={[styles.timelineTrackPlayed, { width: `${timelinePct}%` }]} />
+          </View>
+          <View
+            style={[
+              styles.timelineThumb,
+              { left: `${timelinePct}%` },
+              isDraggingSeek && styles.timelineThumbActive,
+            ]}
+          />
+        </View>
+        <Text style={styles.timelineTimeText}>
+          {formatFullClock(timelineCurrent)} / {formatFullClock(timelineDuration)}
+        </Text>
+      </View>
+    ) : null;
 
   return (
     <View style={styles.root}>
@@ -631,9 +784,20 @@ export function RoomScreen({ session, onClosed }: RoomScreenProps) {
             source={{ uri: localMovieUri }}
             style={styles.fullVideo}
             resizeMode={fitMode === 'cover' ? ResizeMode.COVER : ResizeMode.CONTAIN}
-            useNativeControls={!isFullscreen || controlsVisible}
+            useNativeControls={false}
             shouldPlay
             isMuted={speakerMuted}
+            onPlaybackStatusUpdate={(status: any) => {
+              if (!status?.isLoaded) return;
+              if (typeof status.durationMillis === 'number' && status.durationMillis > 0) {
+                const dur = status.durationMillis / 1000;
+                movieDurationRef.current = dur;
+                setMovieDurationSec(dur);
+              }
+              if (!isDraggingSeekRef.current && typeof status.positionMillis === 'number') {
+                setMovieTimeSec(status.positionMillis / 1000);
+              }
+            }}
           />
         ) : watchParty?.active && watchParty.sourceType === 'url' && watchParty.url ? (
           <Video
@@ -713,7 +877,9 @@ export function RoomScreen({ session, onClosed }: RoomScreenProps) {
               </View>
             </View>
 
-            <View style={styles.fsBottomBar}>
+            <View style={styles.fsBottomContainer}>
+              {renderTimelineBar(true)}
+              <View style={styles.fsBottomBar}>
               <Pressable
                 style={[styles.fsCtrlBtn, !micEnabled && styles.ctrlDanger]}
                 onPress={() => {
@@ -780,20 +946,21 @@ export function RoomScreen({ session, onClosed }: RoomScreenProps) {
                 <PhoneOff color="#fff" size={20} />
               </Pressable>
             </View>
+            </View>
           </>
         )}
 
-        {/* Fullscreen bottom-right ~5cm x 5cm participant PiP popup with X close button */}
+        {/* Fullscreen bottom-right ~5cm x 5cm host/participant PiP popup with X close button */}
         {isFullscreen && pipParticipant && !pipDismissed && (
-          <View style={styles.pipCard}>
-            {pipTrack && pipParticipant.camEnabled !== false ? (
+          <View style={[styles.pipCard, { bottom: controlsVisible ? 128 : 20 }]}>
+            {hasLivePipTrack ? (
               <VideoView
                 key={`pip-${pipTrack.sid || pipParticipant.id}`}
                 style={styles.pipVideo}
                 videoTrack={pipTrack}
                 mirror={false}
                 objectFit="cover"
-                zOrder={2}
+                zOrder={1}
               />
             ) : (
               <View style={styles.pipFallback}>
@@ -809,19 +976,23 @@ export function RoomScreen({ session, onClosed }: RoomScreenProps) {
             <View style={styles.pipNameBar}>
               <Text style={styles.pipName} numberOfLines={1}>
                 {pipParticipant.displayName}
+                {!hasLivePipTrack ? ' · Cam Off' : ''}
               </Text>
             </View>
           </View>
         )}
         {isFullscreen && pipParticipant && pipDismissed && (
           <Pressable
-            style={styles.pipReopenBtn}
+            style={[styles.pipReopenBtn, { bottom: controlsVisible ? 128 : 20 }]}
             onPress={() => setPipDismissed(false)}
           >
             <Text style={styles.pipReopenText}>Show {pipParticipant.displayName}</Text>
           </Pressable>
         )}
       </Pressable>
+
+      {/* Modern Timeline Seek Bar (non-fullscreen) */}
+      {!isFullscreen && renderTimelineBar(false)}
 
       {/* Collapsible Horizontal Participant Strip (hidden in fullscreen) */}
       {!isFullscreen && (
@@ -1196,20 +1367,91 @@ const styles = StyleSheet.create({
     borderColor: 'rgba(255,255,255,0.14)',
   },
   fsExitText: { color: '#fff', fontSize: 12, fontWeight: '600' },
-  fsBottomBar: {
+  fsBottomContainer: {
     position: 'absolute',
-    bottom: 18,
-    alignSelf: 'center',
+    bottom: 12,
+    left: 16,
+    right: 16,
+    alignItems: 'center',
+    gap: 8,
+    zIndex: 20,
+  },
+  fsBottomBar: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 10,
-    backgroundColor: 'rgba(9,13,22,0.78)',
+    backgroundColor: 'rgba(9,13,22,0.82)',
     paddingHorizontal: 14,
     paddingVertical: 10,
     borderRadius: 999,
     borderWidth: 1,
     borderColor: 'rgba(255,255,255,0.14)',
-    zIndex: 20,
+  },
+  timelineWrap: {
+    width: '100%',
+    backgroundColor: '#0b101d',
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderTopWidth: 1,
+    borderTopColor: 'rgba(255,255,255,0.08)',
+  },
+  timelineOverlay: {
+    backgroundColor: 'rgba(9,13,22,0.72)',
+    borderRadius: 14,
+    borderTopWidth: 0,
+    paddingVertical: 6,
+  },
+  timelinePreviewPill: {
+    position: 'absolute',
+    top: -22,
+    backgroundColor: 'rgba(0,0,0,0.92)',
+    borderRadius: 6,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.2)',
+    zIndex: 30,
+  },
+  timelinePreviewText: { color: '#fff', fontSize: 10, fontWeight: '700' },
+  timelineTouch: {
+    width: '100%',
+    height: 28,
+    justifyContent: 'center',
+    position: 'relative',
+  },
+  timelineTrackBg: {
+    width: '100%',
+    height: 5,
+    borderRadius: 999,
+    backgroundColor: 'rgba(156,163,175,0.55)',
+    overflow: 'hidden',
+  },
+  timelineTrackPlayed: {
+    height: '100%',
+    borderRadius: 999,
+    backgroundColor: '#ef4444',
+  },
+  timelineThumb: {
+    position: 'absolute',
+    width: 14,
+    height: 14,
+    borderRadius: 7,
+    marginLeft: -7,
+    backgroundColor: '#ef4444',
+    borderWidth: 2,
+    borderColor: '#ffffff',
+  },
+  timelineThumbActive: {
+    width: 18,
+    height: 18,
+    borderRadius: 9,
+    marginLeft: -9,
+  },
+  timelineTimeText: {
+    color: '#e2e8f0',
+    fontSize: 11,
+    fontWeight: '600',
+    marginTop: 2,
   },
   fsCtrlBtn: {
     width: 44,
@@ -1221,16 +1463,17 @@ const styles = StyleSheet.create({
   },
   pipCard: {
     position: 'absolute',
-    bottom: 78,
+    bottom: 128,
     right: 14,
     width: 140,
     height: 140,
     borderRadius: 16,
     overflow: 'hidden',
     backgroundColor: '#0d1322',
-    borderWidth: 1,
-    borderColor: 'rgba(255,255,255,0.25)',
-    zIndex: 30,
+    borderWidth: 1.5,
+    borderColor: 'rgba(255,255,255,0.3)',
+    elevation: 24,
+    zIndex: 40,
   },
   pipVideo: { width: '100%', height: '100%' },
   pipFallback: {

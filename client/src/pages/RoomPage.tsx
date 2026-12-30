@@ -157,6 +157,21 @@ export function RoomPage() {
     !session.isHost && hostParticipant
       ? room.remoteStreams[hostParticipant.id]?.movieStream || null
       : null;
+  // Fullscreen PiP: participants always see the HOST; host sees a camera-active participant first!
+  const pipParticipant: Participant | null = !session.isHost
+    ? hostParticipant && hostParticipant.id !== session.participantId
+      ? hostParticipant
+      : otherParticipants[0] || null
+    : otherParticipants.find((p) =>
+        room.remoteStreams[p.id]?.cameraStream
+          ?.getVideoTracks()
+          .some((t) => t.readyState === 'live')
+      ) ||
+      otherParticipants[0] ||
+      null;
+  const pipCameraStream = pipParticipant
+    ? room.remoteStreams[pipParticipant.id]?.cameraStream || null
+    : null;
   const isWatchPartyView = Boolean(room.watchParty?.active) || watchPartyViewOpen;
   const effectiveStageMode: 'watch-party' | 'screen-share' | 'grid' = isScreenShareActive
     ? 'screen-share'
@@ -501,13 +516,12 @@ export function RoomPage() {
                     bufferedBytes={bufferChannel.downloadedBytes}
                     pausedForCellular={bufferChannel.pausedForCellular}
                     bufferActive={Boolean(bufferChannel.manifest)}
-                    pipStream={
-                      otherParticipants[0]
-                        ? room.remoteStreams[otherParticipants[0].id]?.cameraStream || null
-                        : null
-                    }
-                    pipName={otherParticipants[0]?.displayName || ''}
-                    pipCamEnabled={Boolean(otherParticipants[0]?.camEnabled)}
+                    pipStream={pipCameraStream}
+                    pipName={pipParticipant?.displayName || ''}
+                    pipCamEnabled={Boolean(
+                      pipParticipant?.camEnabled ||
+                        pipCameraStream?.getVideoTracks().some((t) => t.readyState === 'live')
+                    )}
                     onSwitchToScreenShare={() => {
                       setWatchPartyViewOpen(false);
                       void room.startScreenShare();
