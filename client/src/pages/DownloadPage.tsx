@@ -18,6 +18,8 @@ interface DownloadPageProps {
 
 interface LiveReleaseState {
   version: string;
+  windowsVersion: string;
+  androidVersion: string;
   windowsUrl: string | null;
   androidUrl: string | null;
   windowsSizeLabel: string | null;
@@ -34,6 +36,8 @@ export function DownloadPage({ downloadOnly = false }: DownloadPageProps) {
 
   const [live, setLive] = useState<LiveReleaseState>({
     version: fallbackVersion,
+    windowsVersion: fallbackVersion,
+    androidVersion: fallbackVersion,
     windowsUrl: fallbackWin,
     androidUrl: fallbackAnd,
     windowsSizeLabel: null,
@@ -43,16 +47,46 @@ export function DownloadPage({ downloadOnly = false }: DownloadPageProps) {
   useEffect(() => {
     if (!githubRepo) return;
     let cancelled = false;
-    void fetch(`https://api.github.com/repos/${githubRepo}/releases/latest`)
+    type GhAsset = { name?: string; browser_download_url?: string; size?: number };
+    type GhRelease = { tag_name?: string; draft?: boolean; prerelease?: boolean; assets?: GhAsset[] };
+
+    void fetch(`https://api.github.com/repos/${githubRepo}/releases?per_page=5`, { cache: 'no-store' })
       .then((res) => (res.ok ? res.json() : null))
-      .then((data: { tag_name?: string; assets?: { name?: string; browser_download_url?: string; size?: number }[] } | null) => {
-        if (cancelled || !data) return;
-        const cleanVer = (data.tag_name || fallbackVersion).replace(/^v/i, '');
-        const assets = Array.isArray(data.assets) ? data.assets : [];
-        const winAsset = assets.find((a) => /Priwatch-Setup\.exe$/i.test(a.name || ''));
-        const andAsset = assets.find((a) => /Priwatch\.apk$/i.test(a.name || ''));
+      .then((releases: GhRelease[] | null) => {
+        if (cancelled || !Array.isArray(releases)) return;
+        const published = releases.filter((r) => !r.draft && !r.prerelease);
+        if (published.length === 0) return;
+
+        let winAsset: GhAsset | undefined;
+        let winVer = fallbackVersion;
+        let andAsset: GhAsset | undefined;
+        let andVer = fallbackVersion;
+
+        for (const rel of published) {
+          const assets = Array.isArray(rel.assets) ? rel.assets : [];
+          const ver = (rel.tag_name || fallbackVersion).replace(/^v/i, '');
+          if (!winAsset) {
+            const found = assets.find((a) => /Priwatch-Setup\.exe$/i.test(a.name || ''));
+            if (found) {
+              winAsset = found;
+              winVer = ver;
+            }
+          }
+          if (!andAsset) {
+            const found = assets.find((a) => /Priwatch\.apk$/i.test(a.name || ''));
+            if (found) {
+              andAsset = found;
+              andVer = ver;
+            }
+          }
+          if (winAsset && andAsset) break;
+        }
+
+        const topVer = (published[0]?.tag_name || fallbackVersion).replace(/^v/i, '');
         setLive({
-          version: cleanVer,
+          version: topVer,
+          windowsVersion: winVer,
+          androidVersion: andVer,
           windowsUrl: winAsset?.browser_download_url || fallbackWin,
           androidUrl: andAsset?.browser_download_url || fallbackAnd,
           windowsSizeLabel: formatMb(winAsset?.size),
@@ -67,7 +101,15 @@ export function DownloadPage({ downloadOnly = false }: DownloadPageProps) {
     };
   }, [githubRepo, fallbackVersion, fallbackWin, fallbackAnd]);
 
-  const { version, windowsUrl: windowsDownloadUrl, androidUrl: androidDownloadUrl, windowsSizeLabel, androidSizeLabel } = live;
+  const {
+    version,
+    windowsVersion,
+    androidVersion,
+    windowsUrl: windowsDownloadUrl,
+    androidUrl: androidDownloadUrl,
+    windowsSizeLabel,
+    androidSizeLabel,
+  } = live;
 
   return (
     <div className="min-h-screen bg-[#090d16] text-slate-100 flex flex-col">
@@ -124,7 +166,7 @@ export function DownloadPage({ downloadOnly = false }: DownloadPageProps) {
                   <Monitor className="h-6 w-6" />
                 </div>
                 <span className="rounded-lg border border-slate-700/80 bg-slate-900/70 px-2.5 py-1 font-mono text-[11px] text-slate-300">
-                  v{version} &middot; .exe{windowsSizeLabel ? ` · ${windowsSizeLabel}` : ''}
+                  v{windowsVersion} &middot; .exe{windowsSizeLabel ? ` · ${windowsSizeLabel}` : ''}
                 </span>
               </div>
 
@@ -161,7 +203,7 @@ export function DownloadPage({ downloadOnly = false }: DownloadPageProps) {
                   <Smartphone className="h-6 w-6" />
                 </div>
                 <span className="rounded-lg border border-slate-700/80 bg-slate-900/70 px-2.5 py-1 font-mono text-[11px] text-slate-300">
-                  v{version} &middot; .apk{androidSizeLabel ? ` · ${androidSizeLabel}` : ''}
+                  v{androidVersion} &middot; .apk{androidSizeLabel ? ` · ${androidSizeLabel}` : ''}
                 </span>
               </div>
 
