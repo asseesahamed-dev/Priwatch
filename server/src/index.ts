@@ -1,4 +1,5 @@
 import cors from 'cors';
+import crypto from 'node:crypto';
 import express from 'express';
 import rateLimit from 'express-rate-limit';
 import helmet from 'helmet';
@@ -54,6 +55,17 @@ const joinRoomSchema = z.object({
     .min(1, 'Please enter your display name.')
     .max(40, 'Display name must be at most 40 characters.'),
 });
+
+const downloadVerifySchema = z.object({
+  username: z.string().trim().min(1, 'Please enter username.').max(100),
+  password: z.string().min(1, 'Please enter password.').max(200),
+});
+
+function timingSafeTextEqual(a: string, b: string): boolean {
+  const digestA = crypto.createHash('sha256').update(a, 'utf8').digest();
+  const digestB = crypto.createHash('sha256').update(b, 'utf8').digest();
+  return crypto.timingSafeEqual(digestA, digestB);
+}
 
 const NATIVE_APP_ORIGINS = new Set([
   'http://tauri.localhost',
@@ -164,6 +176,35 @@ async function main() {
     standardHeaders: true,
     legacyHeaders: false,
     message: { error: 'Too many join attempts. Please wait a moment before trying again.' },
+  });
+
+  const downloadVerifyLimiter = rateLimit({
+    windowMs: 60_000,
+    max: 15,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: 'Too many attempts. Please wait a minute and try again.' },
+  });
+
+  app.post('/api/download/verify', downloadVerifyLimiter, (req, res) => {
+    const parsed = downloadVerifySchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid input.' });
+      return;
+    }
+    if (!config.downloadGate.enabled) {
+      res.status(503).json({
+        error: 'Download credentials are not configured on the server yet (set DOWNLOAD_USERNAME and DOWNLOAD_PASSWORD on Render).',
+      });
+      return;
+    }
+    const userOk = timingSafeTextEqual(parsed.data.username, config.downloadGate.username);
+    const passOk = timingSafeTextEqual(parsed.data.password, config.downloadGate.password);
+    if (!userOk || !passOk) {
+      res.status(401).json({ error: 'Incorrect username or password.' });
+      return;
+    }
+    res.json({ ok: true });
   });
 
   app.get('/api/health', async (_req, res) => {

@@ -1,16 +1,23 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import {
   ArrowLeft,
   Clock,
   Download,
   ExternalLink,
+  Eye,
+  EyeOff,
+  Loader2,
+  Lock,
   Monitor,
   ShieldCheck,
   Smartphone,
 } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { BrandLogo } from '../components/BrandLogo';
+import { SERVER_URL } from '../lib/api';
 import { RELEASE_CONFIG } from '../lib/releases';
+
+const UNLOCK_SESSION_KEY = 'priwatch_dl_unlocked';
 
 interface DownloadPageProps {
   downloadOnly?: boolean;
@@ -43,6 +50,61 @@ export function DownloadPage({ downloadOnly = false }: DownloadPageProps) {
     windowsSizeLabel: null,
     androidSizeLabel: null,
   });
+
+  const [unlocked, setUnlocked] = useState<boolean>(() => {
+    try {
+      return window.sessionStorage.getItem(UNLOCK_SESSION_KEY) === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [username, setUsername] = useState('');
+  const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
+  const [authLoading, setAuthLoading] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+
+  const handleUnlock = async (e: FormEvent) => {
+    e.preventDefault();
+    setAuthError(null);
+    setAuthLoading(true);
+    try {
+      const apiBase = SERVER_URL || 'https://privateroom-backend-1hi4.onrender.com';
+      const res = await fetch(`${apiBase}/api/download/verify`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: username.trim(), password }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+      if (!res.ok || !data.ok) {
+        setAuthError(data.error || 'Incorrect username or password.');
+        return;
+      }
+      setUnlocked(true);
+      setPassword('');
+      try {
+        window.sessionStorage.setItem(UNLOCK_SESSION_KEY, '1');
+      } catch {
+        // ignore storage errors
+      }
+    } catch {
+      setAuthError('Could not reach verification server. Please wait a moment and try again.');
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  const handleLock = () => {
+    setUnlocked(false);
+    setUsername('');
+    setPassword('');
+    setAuthError(null);
+    try {
+      window.sessionStorage.removeItem(UNLOCK_SESSION_KEY);
+    } catch {
+      // ignore storage errors
+    }
+  };
 
   useEffect(() => {
     if (!githubRepo) return;
@@ -122,7 +184,7 @@ export function DownloadPage({ downloadOnly = false }: DownloadPageProps) {
         <Link to="/" className="hover:opacity-90 transition">
           <BrandLogo size="md" />
         </Link>
-        {!downloadOnly && (
+        {!downloadOnly ? (
           <Link
             to="/"
             className="inline-flex items-center gap-1.5 rounded-xl border border-slate-800 bg-slate-900/75 px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800 hover:text-white transition"
@@ -130,7 +192,16 @@ export function DownloadPage({ downloadOnly = false }: DownloadPageProps) {
             <ArrowLeft className="h-3.5 w-3.5" />
             <span>Open Web App</span>
           </Link>
-        )}
+        ) : unlocked ? (
+          <button
+            type="button"
+            onClick={handleLock}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-800 bg-slate-900/75 px-3.5 py-2 text-xs font-medium text-slate-300 hover:bg-slate-800 hover:text-white transition cursor-pointer"
+          >
+            <Lock className="h-3.5 w-3.5" />
+            <span>Lock</span>
+          </button>
+        ) : null}
       </header>
 
       {/* Main */}
@@ -156,8 +227,91 @@ export function DownloadPage({ downloadOnly = false }: DownloadPageProps) {
           </p>
         </div>
 
-        {/* Download Cards */}
-        <div className="mt-9 grid w-full grid-cols-1 gap-5 sm:grid-cols-2">
+        {!unlocked ? (
+          <form
+            onSubmit={(e) => void handleUnlock(e)}
+            className="mt-9 w-full max-w-md rounded-3xl border border-indigo-500/35 bg-[#111827]/95 p-6 sm:p-7 shadow-2xl space-y-4"
+          >
+            <div className="flex items-center gap-2.5 text-white">
+              <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-indigo-500/15 border border-indigo-500/30 text-indigo-300">
+                <Lock className="h-5 w-5" />
+              </div>
+              <div>
+                <h2 className="text-base font-bold">Protected Download</h2>
+                <p className="text-xs text-slate-400">Enter username and password to unlock downloads.</p>
+              </div>
+            </div>
+
+            <div>
+              <label htmlFor="dl-username" className="block text-xs font-medium text-slate-300 mb-1.5">
+                Username
+              </label>
+              <input
+                id="dl-username"
+                type="text"
+                autoComplete="username"
+                required
+                value={username}
+                onChange={(e) => setUsername(e.target.value)}
+                placeholder="Enter username"
+                className="w-full rounded-xl border border-slate-700 bg-[#090d16] px-3.5 py-2.5 text-sm text-white placeholder-slate-500 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/30"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="dl-password" className="block text-xs font-medium text-slate-300 mb-1.5">
+                Password
+              </label>
+              <div className="relative">
+                <input
+                  id="dl-password"
+                  type={showPassword ? 'text' : 'password'}
+                  autoComplete="current-password"
+                  required
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder="Enter password"
+                  className="w-full rounded-xl border border-slate-700 bg-[#090d16] px-3.5 py-2.5 pr-10 text-sm text-white placeholder-slate-500 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/30"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((v) => !v)}
+                  aria-label={showPassword ? 'Hide password' : 'Show password'}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white cursor-pointer"
+                >
+                  {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                </button>
+              </div>
+            </div>
+
+            {authError && (
+              <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-200">
+                {authError}
+              </div>
+            )}
+
+            <button
+              type="submit"
+              disabled={authLoading}
+              className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-indigo-600 to-violet-600 px-5 py-3 text-sm font-semibold text-white shadow-lg shadow-indigo-600/25 hover:from-indigo-500 hover:to-violet-500 disabled:opacity-60 transition cursor-pointer"
+            >
+              {authLoading ? (
+                <>
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  <span>Verifying...</span>
+                </>
+              ) : (
+                <>
+                  <Lock className="h-4 w-4" />
+                  <span>Unlock Downloads</span>
+                </>
+              )}
+            </button>
+          </form>
+        ) : (
+          <>
+            {/* Download Cards */}
+            <div className="mt-9 grid w-full grid-cols-1 gap-5 sm:grid-cols-2">
           {/* Windows (.exe) */}
           <div className="flex flex-col justify-between rounded-3xl border border-indigo-500/35 bg-gradient-to-b from-indigo-500/10 to-[#111827] p-6 sm:p-7 shadow-xl">
             <div>
@@ -243,6 +397,8 @@ export function DownloadPage({ downloadOnly = false }: DownloadPageProps) {
             <span>View release notes &amp; all versions on GitHub Releases</span>
             <ExternalLink className="h-3.5 w-3.5" />
           </a>
+        )}
+          </>
         )}
 
         {/* Installation Instructions */}

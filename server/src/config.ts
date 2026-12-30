@@ -95,4 +95,9 @@ export const config = {
   maxParticipants: livekitEnabled
     ? Number(process.env.MAX_PARTICIPANTS_SFU || 50)
     : Number(process.env.MAX_PARTICIPANTS_P2P || 8),
+  downloadGate: {
+    enabled: Boolean(process.env.DOWNLOAD_USERNAME?.trim() && process.env.DOWNLOAD_PASSWORD),
+    username: process.env.DOWNLOAD_USERNAME?.trim() || '',
+    password: process.env.DOWNLOAD_PASSWORD || '',
+  },
 };
